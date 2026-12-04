@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+.venv/
+node_modules/
+.env
+secrets/
+admin.json
+data/
+baseline/
+runtime/
+*.sqlite3*
+*.log
+*.tar
+*.tar.gz
+*.zip
