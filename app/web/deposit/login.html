@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="same-origin">
+  <title>登录 · 工银理财活期利率函</title>
+  <link rel="stylesheet" href="/deposit/deposit.css">
+  <script src="/deposit/login.js" defer></script>
+</head>
+<body class="login-page">
+  <main class="login-card">
+    <div class="brand"><span class="brand-mark" aria-hidden="true">工</span><span><strong>工银理财</strong><small>活期利率函复核台</small></span></div>
+    <h1>登录复核台</h1>
+    <p class="subtle">上传银行利率函，复核账户与利率，核对交易记录。</p>
+    <form id="deposit-login-form">
+      <label for="deposit-username">用户名</label><input id="deposit-username" name="username" autocomplete="username" required maxlength="100" autocapitalize="none" spellcheck="false">
+      <label for="deposit-password">密码</label><input id="deposit-password" name="password" type="password" autocomplete="current-password" required>
+      <div id="deposit-login-notice" class="notice" role="status" hidden></div>
+      <button type="submit" class="primary">登录</button>
+    </form>
+    <p class="subtle">登录自成功起最多有效 24 小时；操作不会延长有效期。请在使用结束后退出登录。</p>
+  </main>
+  <noscript>请启用 JavaScript 后登录。</noscript>
+</body>
+</html>

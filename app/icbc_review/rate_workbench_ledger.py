@@ -1,0 +1,159 @@
+"""Durable workbench posting evidence and idempotent delivery to the existing success ledger."""
+from datetime import datetime, timezone
+import json
+import sqlite3
+
+from .rate_domain import bank_key, display_product_name
+from .rate_operations import fingerprint, save
+from .rate_operations_api import select
+from .rate_operations_files import REPORTS
+from .rate_workbench_import import WorkbenchError, tabular_xlsx
+
+
+def initialize(con):
+    con.execute("""CREATE TABLE IF NOT EXISTS wb_posting_events(
+        seq INTEGER PRIMARY KEY AUTOINCREMENT, workspace_id TEXT NOT NULL, batch_id TEXT NOT NULL,
+        transaction_id TEXT NOT NULL, stamp TEXT NOT NULL, evidence TEXT NOT NULL,
+        delivered INTEGER NOT NULL DEFAULT 0 CHECK(delivered IN (0,1)),
+        UNIQUE(workspace_id,batch_id,transaction_id))""")
+    con.execute('CREATE INDEX IF NOT EXISTS wb_pending_postings ON wb_posting_events(workspace_id,delivered,seq)')
+
+
+def freeze(con, workspace, slot, tx, actor, reason):
+    a, s, letter = slot['account'], slot['segment'], slot['letter']
+    manual=slot.get('manual')
+    if not all((a['product_name'], a['product_code'], a['bank_account'], letter['bank'])) or (not manual and not a['opening_bank']):
+        return
+    if con.execute('SELECT 1 FROM wb_projection_holds WHERE workspace_id=? AND account_id=? LIMIT 1',
+                   (workspace,a['account_id'])).fetchone():
+        return
+    baseline = con.execute("SELECT value FROM meta WHERE key='input_sha256'").fetchone()
+    input_hash = con.execute('SELECT sha256 FROM wb_import_files WHERE workspace_id=? AND batch_id=?',
+                             (workspace,tx['legacy_document_id'])).fetchone()
+    fingerprints = json.loads(baseline[0]) if baseline else {}
+    if tx['origin']=='legacy' and not fingerprints.get('transactions'):
+        return
+    source = dict(source_kind='workbench', workspace_id=workspace, batch_id=tx['legacy_document_id'],
+        row_key=tx['transaction_id'], source_row=tx['ordinal'], filename=tx['filename'],
+        uploaded_at=tx['created_at'], source_id=letter['source_id'], document_id=letter['letter_id'],
+        version=letter['version'], received_at=letter['received_at'], account_id=a['account_id'],
+        segment_id=s['segment_id'], letter_start=s['effective_date'], letter_end_exclusive=slot['end'],
+        transaction_effective_date=tx['effective_date'], source_rate_raw=tx['source_rate_raw'],
+        review_status=letter['review_status'], source_eligible=bool(letter['posting_eligible']),
+        attested_content_sha256=letter['attested_content_sha256'],attested_version=letter['attested_version'],
+        attested_basis=letter['attested_basis'],condition_kind=s.get('condition_kind') or 'base_period',
+        verified_fallback=bool(s.get('verified_fallback')),
+        original_sha256=input_hash[0] if input_hash else None, original_batch_kind=tx['origin'],
+        transaction_baseline_sha256=fingerprints.get('transactions') if tx['origin']=='legacy' else None,
+        operations_baseline_sha256=fingerprints.get('operations'),
+        rule='workbench-maintenance-day-v1', actor=actor, action=reason)
+    if slot.get('native_subset'):
+        source.update(source_eligible=True,attested_basis='NATIVE_ACCOUNT_MATCH',
+                      attested_version=letter['version'],attested_content_sha256=slot['native_subset'])
+    if manual:
+        # A single working row can combine an account edit on one receipt and
+        # later shared terms on another. Freeze the exact values used to match.
+        account=dict(accountId=a['account_id'],productName=a['product_name'],productCode=a['product_code'],
+                     bankAccount=a['bank_account'],paymentAccount=a['payment_account'],openingBank=a['opening_bank'] or '')
+        terms=sorted((t['segment_id'],t['effective_date'],t['annual_rate_pct'],t.get('end_date_exclusive'))
+                     for t in letter['manual_terms'])
+        primary=manual.get('primary_audit',manual)
+        source.update(source_eligible=True,attested_basis='MANUAL_SAVE',attested_version=primary['version'],
+                      manual_audit_id=primary['audit'],manual_saved_at=primary['stamp'],
+                      attested_content_sha256=fingerprint([letter['bank'],account,terms]))
+        if manual.get('contributing_audits'):
+            source.update(manual_source_id=primary['source'],manual_document_id=primary['document'],
+                          manual_audit_ids=manual['contributing_audits'],manual_field_audits=manual['field_audits'])
+    # The legacy projection uses YYYYMMDD including for its deduplication key.
+    day = tx['business_day'].replace('-','')
+    value = dict(business_date=day, department='', holder=a['product_name'], product_code=a['product_code'],
+        account=a['bank_account'], opening_bank=a['opening_bank'], institution=letter['bank'],
+        rate=tx['annual_rate_pct'], effective_date=tx['effective_date'].replace('-',''),
+        coverage_start=max(day,s['effective_date'].replace('-','')),
+        end_date_exclusive=slot['end'].replace('-','') if slot['end'] else None,
+        letter_segments=[dict(document_id=letter['letter_id'],source_id=letter['source_id'],
+            version=letter['version'],account_id=a['account_id'],segment_id=s['segment_id'])],source=source)
+    line = tx['transaction_id']
+    prior = con.execute('SELECT evidence FROM wb_posting_events WHERE workspace_id=? AND batch_id=? AND transaction_id=?',
+                        (workspace,tx['legacy_document_id'],line)).fetchone()
+    if prior:
+        # A replacement letter can independently establish the same success. Keep the original
+        # receipt and row ID, and let the success ledger deduplicate the business result.
+        def binding(v):
+            proof = v['source']
+            return [proof['document_id'],proof['account_id'],proof['segment_id'],proof['letter_start'],
+                    v['end_date_exclusive'], v['opening_bank'], v['institution'], v['product_code'], v['holder']]
+        current = binding(value)
+        if current == binding(json.loads(prior[0])):
+            return
+        line = line+':'+fingerprint(current)
+    con.execute("""INSERT INTO wb_posting_events(workspace_id,batch_id,transaction_id,stamp,evidence)
+        VALUES(?,?,?,?,?) ON CONFLICT(workspace_id,batch_id,transaction_id) DO NOTHING""",
+        (workspace,tx['legacy_document_id'],line,datetime.now(timezone.utc).isoformat(),
+         json.dumps(value,ensure_ascii=False,separators=(',',':'))))
+
+
+def _send(operations, events):
+    with operations.store.connection() as src, operations.connection(True) as con:
+        matcher = operations.store._matcher(src)
+        for event in events:
+            value = json.loads(event['evidence'])
+            source = value['source']
+            batch, line = event['batch_id'],event['transaction_id']
+            # All frozen workbench IDs are globally generated. A repeated event sees
+            # the transaction committed on a previous delivery before touching the ledger.
+            if con.execute("SELECT 1 FROM postings WHERE source='workbench' AND batch=? AND row_key=?",(batch,line)).fetchone():
+                continue
+            match = matcher.match(value['institution'])
+            value['bank_id'] = match.get('id') or bank_key(value['institution'])
+            slot = fingerprint([value[k] for k in ('business_date','bank_id','product_code','account','effective_date')])
+            value['id'] = fingerprint([slot,value['rate']])
+            source['created_at'] = event['stamp']
+            source['bank_id'] = value['bank_id']
+            con.execute('INSERT INTO postings VALUES (?,?,?,?,?,?,?)',('workbench',batch,line,slot,value['rate'],
+                event['stamp'],json.dumps(value,ensure_ascii=False,separators=(',',':'))))
+            # Keep one receipt per immutable source row: a second row can qualify
+            # later when its own letter is reviewed.
+            receipt_id = 'workbench:'+batch+':'+line
+            save(con,'receipt',dict(id=receipt_id,batch_id=batch,row_key=line,workspace_id=event['workspace_id'],
+                status='registered',business_date=value['business_date'],ledger_id=value['id'],
+                source_kind='workbench',registered=1))
+
+
+def _through(store, operations, ceiling):
+    while True:
+        with store.connection() as con:
+            events = list(con.execute("""SELECT * FROM wb_posting_events WHERE workspace_id=? AND delivered=0
+                AND seq<=? ORDER BY seq LIMIT 128""",(store.workspace,ceiling)))
+        if not events:
+            return
+        _send(operations,events)
+        with store.connection(write=True) as con:
+            con.executemany('UPDATE wb_posting_events SET delivered=1 WHERE workspace_id=? AND seq=?',
+                            ((store.workspace,event['seq']) for event in events))
+
+
+def deliver(store,operations):
+    with store.connection() as con:
+        ceiling = con.execute('SELECT coalesce(max(seq),0) FROM wb_posting_events WHERE workspace_id=? AND delivered=0',
+                              (store.workspace,)).fetchone()[0]
+    if ceiling:
+        try:
+            _through(store,operations,ceiling)
+        except (sqlite3.Error,ValueError,RuntimeError) as exc:
+            raise WorkbenchError(503,'POSTING_PENDING','成功台账正在同步，请稍后重试') from exc
+
+
+def success_ledger(store,operations,query,*,export=False):
+    deliver(store,operations)
+    history = query.get('history','')
+    rows = operations.ledger(history=history=='1' or history==['1'])
+    # The original rows and frozen department remain intact. Emit the agreed
+    # nine columns from a separate read projection, including old records.
+    values = [dict(r,department='',institution_display=r['institution'],
+                   holder=display_product_name(r.get('holder'),r.get('product_code'))) for r in rows]
+    filtered = select(values,query,export=export)
+    if not export:
+        return filtered
+    headers, fields = REPORTS['ledger']
+    return tabular_xlsx(headers,(tuple(row.get(k) for k in fields) for row in filtered))

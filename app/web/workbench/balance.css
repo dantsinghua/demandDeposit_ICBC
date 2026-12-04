@@ -1,0 +1,67 @@
+.moduleNav{display:flex;align-items:center;gap:4px;padding:3px;background:#f5f1f2;border-radius:10px}.moduleNav a{padding:6px 15px;text-decoration:none;color:#786b70;font-size:14px;border-radius:7px;white-space:nowrap}.moduleNav a[aria-current]{background:#fff;color:#8b203a;font-weight:650;box-shadow:0 1px 4px #47172615}.moduleNav a:hover{color:#a02043}
+.balHero{background:linear-gradient(118deg,#411d32 6%,#80324f 53%,#ac5156 78%,#bd7668)}.balHero:before,.balHero:after{content:"";position:absolute;z-index:-1;pointer-events:none;width:72%;height:200%;top:-120%;right:-9%;border-radius:50%;transform:rotate(-16deg);border:1px solid #ffd3c566;box-shadow:0 9px 0 #ffffff08,0 22px 0 #ffd9c611,0 39px 0 #ffd9c610,0 63px 0 #ffd9c619,0 94px 0 #ffd9c611}.balHero:after{top:70%;right:5%;transform:rotate(-11deg)}
+.balance #stats .metric{min-height:57px}.balance #stats .metric label{color:#82757a}.balance .tools{flex-wrap:wrap;gap:8px}.balance .tools label{font-size:13px;color:#75676e;white-space:nowrap}.balance input[type=date],.balForm input,.balForm select{border:1px solid #ded7da;border-radius:7px;padding:7px;background:white;font:inherit}.balance .ledger table{min-width:1160px;table-layout:auto}.balance .ledger td,.balance .ledger th{padding:9px 8px;white-space:nowrap}.balance thead select{font-size:11px;display:block;max-width:110px;margin:4px auto 0;padding:2px 4px}.balance .ledger th{vertical-align:top}.balance .status{font-weight:500}.balance #dataLabel{font-size:12px;color:#89757d}.balance #balPages{margin-left:auto;display:flex;gap:6px}.balance footer button{padding:3px 9px}.balForm{display:grid;gap:12px;padding:16px 20px;min-width:min(390px,85vw)}.balForm label{display:grid;gap:4px;font-size:14px}.balForm p{margin:0;font-size:14px}.balForm .error{color:#a1203b}.balance button[hidden]{display:none}.balance .balLink{border:0;background:none;text-decoration:underline;text-underline-offset:3px;color:#8e2643}.balance .statement{color:#795968;background:#f7f0f3}.balance .ledger td.dateNum{color:#4e4348}.balance .ledger td.balRate{font-weight:650}#editFields{max-height:58vh;overflow:auto}
+@media(max-width:740px){:where(html:not(.rateWorkbench)) header:has(.moduleNav){gap:6px;padding-inline:8px}:where(html:not(.rateWorkbench)) header:has(.moduleNav) .demo,:where(html:not(.rateWorkbench)) header:has(.moduleNav) aside>.avatar,:where(html:not(.rateWorkbench)) header:has(.moduleNav) aside>.avatar+span{display:none}:where(html:not(.rateWorkbench)) .moduleNav a{padding:5px 6px;font-size:12px}:where(html:not(.rateWorkbench)) .balance .tools nav{width:auto}}
+
+.balance .ledger tr.maintained>td,.balance .ledger tr.quarterUpdated>td{background:#edf7f0}
+.balance .ledger tr.maintained:hover>td,.balance .ledger tr.quarterUpdated:hover>td{background:#e2f1e7}
+.balance .statusGood{color:#316d48;background:#d9eedf}
+.balance .statusPending{color:#855b22;background:#f9eedb}
+.balance .zeroBadge{display:inline-block;vertical-align:middle;margin-left:5px;padding:1px 6px;border:1px solid #dfcfd3;border-radius:10px;background:#f9f2f4;color:#7b5260;font-size:11px;white-space:nowrap}
+.balance .balDetail{display:inline;margin-inline-start:6px;color:#79616a;font-size:12px;font-weight:400}
+.balance .balDifference{color:#9a2949}
+.balance #dataLabel{max-width:32em;white-space:normal}
+.balance .balDate{display:inline-flex;align-items:center;gap:6px}
+.balance .balUnavailable{color:#98516a}
+.balForm input[readonly]{background:#f4eff1;color:#64575e}
+.balForm small{color:#796a71;overflow-wrap:anywhere}
+.balEditError{color:#a1203b;margin:0;padding:0 20px 8px}
+.balEditError:empty{display:none}
+#balanceTable .balEmpty{text-align:center;padding:30px 12px;color:#89757d}
+.balance #balPages{align-items:center;white-space:nowrap}
+
+#balanceTable{
+  --balance-actions:88px;
+  --balance-status:148px;
+  table-layout:fixed;
+  border-collapse:separate;
+  border-spacing:0;
+}
+#balanceTable thead select{box-sizing:border-box;width:100%;min-width:0;max-width:100%}
+#balanceTable:has(th[data-field="holder"]){min-width:1370px}
+#balanceTable th[data-field="department"]{width:5.5em}
+#balanceTable th[data-field="productCode"]{width:7em}
+#balanceTable th[data-field="investmentName"]{width:7em}
+#balanceTable th[data-field="bank"],#balanceTable th[data-field="openingBank"]{width:11.5%}
+#balanceTable th[data-field="account"]{width:clamp(142px,15ch,178px)}
+#balanceTable th[data-field="rate"]{width:5.5em}
+#balanceTable th[data-field="effectiveDate"],#balanceTable th[data-field="maintenanceDay"]{width:7em}
+#balanceTable th,#balanceTable td{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#balanceTable .balStatusColumn{position:sticky;right:0;width:var(--balance-status);box-shadow:-3px 0 4px -4px #957984}
+#balanceTable:has(.balActionColumn) .balStatusColumn{right:var(--balance-actions)}
+#balanceTable .balActionColumn{position:sticky;right:0;width:var(--balance-actions)}
+#balanceTable tbody tr{--pinned-cell:#fff}
+#balanceTable tbody tr:hover{--pinned-cell:#fffafb}
+#balanceTable tbody tr:is(.maintained,.quarterUpdated){--pinned-cell:#edf7f0}
+#balanceTable tbody tr:is(.maintained,.quarterUpdated):hover{--pinned-cell:#e2f1e7}
+#balanceTable tbody :is(.balStatusColumn,.balActionColumn){z-index:1;background:var(--pinned-cell)}
+#balanceTable thead :is(.balStatusColumn,.balActionColumn){z-index:3;background:#f9f8f9}
+@media(max-width:600px){#balanceTable{--balance-actions:76px;--balance-status:114px}}
+
+
+#uploadDialog{width:min(490px,calc(100% - 32px));max-width:calc(100% - 32px)}
+#uploadDialog .balForm{min-width:0;gap:12px;padding:20px}
+.balFileRow{display:flex;align-items:center;gap:12px;min-width:0}
+.balFileRow .fileBtn{flex:none}
+.balFileRow .fileBtn:hover{background:#88152c;color:white}
+#sheetName{overflow-wrap:anywhere;min-width:0;font-size:14px}
+#fileHelp{color:#796971;line-height:1.6}
+#fileError:empty{display:none}
+
+#balanceTable:has(th[data-field="holder"]) th[data-field="rate"]{width:8.5em}
+#balanceTable .balanceRateLine{display:flex;align-items:baseline;justify-content:center;gap:.3em;line-height:1.45;font-variant-numeric:tabular-nums}
+#balanceTable .balanceRateLine small{font-size:.78em;font-weight:400;color:#766b70}
+#balanceTable .balanceRateSource{color:#313b3d}
+#balanceTable .balanceRateInput{margin-top:2px;font-size:.9em;font-weight:500}
+#balanceTable td.balanceRateDifference{background:#fbecef}
+#balanceTable .balanceRateDifference .balanceRateInput,#balanceTable .balanceRateDifference .balanceRateInput small{color:#9a2341}

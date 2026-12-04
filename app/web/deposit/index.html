@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="same-origin">
+  <title>工银理财 · 活期利率函</title>
+  <link rel="stylesheet" href="/deposit/deposit.css">
+  <script src="/deposit/app.js" defer></script>
+  <script src="/deposit/rate.js" defer></script>
+</head>
+<body class="deposit-workspace">
+  <header class="topbar">
+    <a class="brand" href="/deposit/#rates"><span class="brand-mark" aria-hidden="true">工</span><span><strong>工银理财</strong><small>活期利率函复核台</small></span></a>
+    <div class="session-controls"><button type="button" id="open-operations" hidden>运营工作台</button><button type="button" id="open-reference-batch" hidden>批量导入</button><span id="deposit-user"></span><span id="deposit-expiry" class="subtle"></span><button id="deposit-logout" type="button" disabled>退出登录</button></div>
+  </header>
+  <main>
+    <div id="deposit-session-notice" role="status" class="notice">正在确认登录状态…</div>
+    <button id="deposit-session-retry" type="button" hidden>重新检查登录状态</button>
+    <section id="rate-page" aria-label="活期利率函工作区" hidden></section>
+  </main>
+  <dialog id="operations-dialog" aria-labelledby="operations-title">
+    <header class="section-heading"><h2 id="operations-title">运营工作台</h2><button type="button" id="ops-close">关闭</button></header>
+    <nav id="ops-navigation" aria-label="运营模块"></nav>
+    <p id="ops-message" role="status" hidden></p>
+    <section id="ops-content"></section>
+  </dialog>
+  <footer>网页上传 · 原件留存 · 人工复核 · 历史核对批次保留</footer>
+  <noscript>请启用 JavaScript 后使用利率函复核台。</noscript>
+</body>
+</html>
