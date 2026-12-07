@@ -69,7 +69,7 @@ RUNTIME_TABLES = (
 )
 FORMATS = {"pdf":"PDF","doc":"DOC","docx":"DOCX","bmp":"IMAGE","jpg":"IMAGE","jpeg":"IMAGE","png":"IMAGE","webp":"IMAGE"}
 REVIEW_RULE_VERSION = 5
-INTERNAL = {"pendingSignerRevision","signerEvidence","auditRecognition","reviewGenerationRefresh","registeredGroups","openingBanks","segmentEnds","segmentRules","clauseRules","nativePostingGroupIds","nativePartialAccounts","nativeGroupsAfterOwnership","postingEligible","postingEligibleAfterOwnership","previewPages","receivedAt","received_at"}
+INTERNAL = {"pendingSignerRevision","signerEvidence","auditRecognition","reviewGenerationRefresh","registeredGroups","openingBanks","segmentEnds","segmentRules","clauseRules","nativePostingGroupIds","nativePartialAccounts","nativeGroupsAfterOwnership","postingEligible","postingEligibleAfterOwnership","previewPages","receivedAt","received_at","overwriteConfirm"}
 
 
 def utcnow():
@@ -1369,7 +1369,8 @@ class WorkbenchStore:
         placeholders = ','.join('?' for _ in ids)
         with self.connection() as con:
             rows = con.execute(f"""
-                SELECT d.source_id, d.pending, json_extract(d.draft,'$.recognition') AS recognition, p.policy
+                SELECT d.source_id, d.pending, json_extract(d.draft,'$.recognition') AS recognition,
+                       json_extract(d.draft,'$.overwriteConfirm') AS overwrite, p.policy
                 FROM wb_drafts d
                 LEFT JOIN wb_review_policy p ON p.workspace_id=d.workspace_id AND p.source_id=d.source_id
                 WHERE d.workspace_id=? AND d.source_id IN ({placeholders})
@@ -1377,9 +1378,16 @@ class WorkbenchStore:
                                   WHERE x.workspace_id=d.workspace_id AND x.source_id=d.source_id)
                 """,(self.workspace,*ids))
             statuses = {}
+            prompts = {}
             for row in rows:
                 if row['pending']:
                     state = 'PROCESSING' if row['source_id'] == active else 'QUEUED'
+                elif row['overwrite']:
+                    state = 'OVERWRITE_CONFIRM'
+                    try:
+                        prompts[row['source_id']] = json.loads(row['overwrite'])
+                    except (TypeError, ValueError, json.JSONDecodeError):
+                        prompts[row['source_id']] = []
                 elif row['recognition'] not in ('EXTRACTED','PARTIAL'):
                     state = 'UNRECOGNIZED'
                 elif row['recognition'] == 'EXTRACTED' and row['policy'] == 'NATIVE_TEXT':
@@ -1387,7 +1395,13 @@ class WorkbenchStore:
                 else:
                     state = 'NEEDS_REVIEW'
                 statuses[row['source_id']] = state
-        return [{'sourceId':sid, 'status':statuses.get(sid,'UNAVAILABLE')} for sid in ids]
+        result = []
+        for sid in ids:
+            item = {'sourceId':sid, 'status':statuses.get(sid,'UNAVAILABLE')}
+            if item['status'] == 'OVERWRITE_CONFIRM':
+                item['conflicts'] = prompts.get(sid) or []
+            result.append(item)
+        return result
 
     def set_recognition(self,source_id,draft):
         with self.connection(True) as con:
@@ -1480,7 +1494,207 @@ class WorkbenchStore:
         con.execute("UPDATE wb_drafts SET active=0 WHERE workspace_id=? AND source_id=?",(self.workspace,sid))
         return versions
 
-    def _register_recognized_groups(self,con,sid,draft,*,prior_versions=None):
+    def _overlap_conflicts(self, con, sid, draft):
+        matched = self._matched_periods(con)
+        blocked = self._mismatch_periods(con)
+        return [item for item in self._overlap_rows(con, sid, draft)
+                if (item["account"], item["period"]) in matched and (item["letterId"], item["period"]) not in blocked]
+
+    def _overlap_rows(self, con, sid, draft):
+        opening = draft.get("openingBanks") if isinstance(draft.get("openingBanks"), dict) else {}
+        wanted = []
+        seen = set()
+        for group in draft.get("groups") or []:
+            if not isinstance(group, dict):
+                continue
+            bank = group.get("bank") if isinstance(group.get("bank"), str) else ""
+            for account in group.get("accounts") or []:
+                if not isinstance(account, dict):
+                    continue
+                aid = account.get("accountId") if isinstance(account.get("accountId"), str) else ""
+                named = opening.get(aid) if isinstance(opening.get(aid), str) else ""
+                own = account.get("openingBank") if isinstance(account.get("openingBank"), str) else ""
+                branch = (named or own or bank).strip() or "未标明支行"
+                product = account.get("productName") if isinstance(account.get("productName"), str) else ""
+                number = account.get("bankAccount") if isinstance(account.get("bankAccount"), str) else ""
+                product, number = product.strip(), number.strip()
+                if not product or not number:
+                    continue
+                for seg in group.get("segments") or []:
+                    if not isinstance(seg, dict):
+                        continue
+                    start = seg.get("effectiveDate") if isinstance(seg.get("effectiveDate"), str) else ""
+                    rate = seg.get("annualRatePct")
+                    if not start or rate is None or rate == "":
+                        continue
+                    key = (branch, product, number, start)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    wanted.append(key)
+        if not wanted:
+            return []
+        existing = {}
+        rows = con.execute("""
+            SELECT l.letter_id, l.bank, a.account_id, a.product_name, a.bank_account,
+                   coalesce(e.opening_bank, '') AS opening_bank, s.effective_date, s.annual_rate_pct
+            FROM letters l
+            JOIN accounts a ON a.workspace_id=l.workspace_id AND a.letter_id=l.letter_id
+            LEFT JOIN wb_account_evidence e ON e.workspace_id=a.workspace_id AND e.account_id=a.account_id
+            JOIN segments s ON s.workspace_id=l.workspace_id AND s.letter_id=l.letter_id
+            WHERE l.workspace_id=? AND l.source_id<>? AND s.annual_rate_pct IS NOT NULL AND s.annual_rate_pct<>''
+            """, (self.workspace, sid))
+        for row in rows:
+            branch = (row["opening_bank"] or row["bank"] or "").strip() or "未标明支行"
+            product = (row["product_name"] or "").strip()
+            number = (row["bank_account"] or "").strip()
+            start = row["effective_date"] or ""
+            key = (branch, product, number, start)
+            if key not in existing:
+                existing[key] = []
+            existing[key].append(row)
+        conflicts = []
+        noted = set()
+        for key in wanted:
+            for row in existing.get(key, ()):
+                mark = (row["letter_id"], row["account_id"], key[3])
+                if mark in noted:
+                    continue
+                noted.add(mark)
+                conflicts.append({
+                    "branch": key[0], "product": key[1], "account": key[2], "period": key[3],
+                    "rate": row["annual_rate_pct"], "letterId": row["letter_id"], "accountId": row["account_id"],
+                })
+        return conflicts
+
+    def _matched_periods(self, con):
+        """Account and letter period already reconciled against an imported transaction."""
+        from . import rate_workbench_compare as compare
+        letters, accounts, segments, transactions, _ = compare._read(con, self.workspace)
+        slots = compare._slots(letters, accounts, segments, include_review=True)
+        found = set()
+        for number, txs in transactions.items():
+            for item in compare._compare_transactions(slots.get(number, []), txs):
+                if item.result != "MATCH" or not item.slot:
+                    continue
+                account = (item.tx.get("bank_account") or number or "").strip()
+                start = item.slot.get("start") or ""
+                if account and start:
+                    found.add((account, start))
+        return found
+
+    def _mismatch_periods(self, con):
+        """Shared periods that already disagree with an imported transaction."""
+        from . import rate_workbench_compare as compare
+        letters, accounts, segments, transactions, _ = compare._read(con, self.workspace)
+        slots = compare._slots(letters, accounts, segments, include_review=True)
+        blocked = set()
+        for number, txs in transactions.items():
+            for item in compare._compare_transactions(slots.get(number, []), txs):
+                if item.result == "MATCH" or not item.slot:
+                    continue
+                start = item.slot.get("start") or ""
+                letter_id = item.slot["letter"]["letter_id"]
+                if letter_id and start:
+                    blocked.add((letter_id, start))
+        return blocked
+
+    def _apply_confirmed_rates(self, con, source_id, draft, conflicts, actor):
+        """Replace one confirmed account period without touching its other periods or other accounts."""
+        rates = {}
+        for group in draft.get("groups") or []:
+            if not isinstance(group, dict):
+                continue
+            segments = [seg for seg in group.get("segments") or [] if isinstance(seg, dict)]
+            for account in group.get("accounts") or []:
+                if not isinstance(account, dict):
+                    continue
+                number = account.get("bankAccount") if isinstance(account.get("bankAccount"), str) else ""
+                number = number.strip()
+                for seg in segments:
+                    start = seg.get("effectiveDate") if isinstance(seg.get("effectiveDate"), str) else ""
+                    rate = seg.get("annualRatePct")
+                    if number and start and rate not in (None, ""):
+                        rates[(number, start)] = str(rate)
+        chosen = {}
+        for item in conflicts:
+            if not isinstance(item, dict):
+                continue
+            lid, aid, day = item.get("letterId"), item.get("accountId"), item.get("period")
+            number = item.get("account") if isinstance(item.get("account"), str) else ""
+            rate = rates.get((number.strip(), day))
+            if isinstance(lid, str) and isinstance(aid, str) and isinstance(day, str) and rate:
+                chosen.setdefault((lid, aid), {})[day] = rate
+        if not chosen:
+            return False
+        for (lid, aid), days in chosen.items():
+            letter = self._letter(con, lid, local_values=True)
+            account = next((a for a in letter["accounts"] if a["accountId"] == aid), None)
+            if account is None:
+                continue
+            opening = account.get("openingBank") or letter.get("bank") or ""
+            new_id = val.uuid_id()
+            segments = []
+            for day, rate in sorted(days.items()):
+                current = next((s for s in letter["segments"] if s.get("effectiveDate") == day), None)
+                if current is None:
+                    continue
+                segments.append(dict(current, segmentId=val.uuid_id(), annualRatePct=rate))
+            if not segments:
+                continue
+            after = self._write_group(con, source_id, val.uuid_id(), {
+                "bank": letter["bank"], "accounts": [dict(account, accountId=new_id, openingBank=opening)],
+                "segments": segments, "anchors": [], "action": "SAVE"}, None)
+            for item in after.get("accounts") or []:
+                item["openingBank"] = opening
+            after = dict(after, operatorChangedAccounts=[new_id])
+            self.audit(con, actor, "save", after["letterId"], None, after)
+            if opening:
+                con.execute("INSERT OR REPLACE INTO wb_account_evidence VALUES (?,?,?)",
+                            (self.workspace, new_id, opening))
+            self._rematch(con, {account["bankAccount"]}, actor, "save", {after["letterId"]})
+        return True
+
+    def _retain_overwrite_groups(self, con, sid, draft, allowed):
+        """Keep a new rate only when that account and period is confirmed consistent, or is new."""
+        blocked = {(item["account"], item["period"]) for item in self._overlap_rows(con, sid, draft)}
+        allowed = set(allowed)
+        kept_groups = []
+        for group in draft.get("groups") or []:
+            if not isinstance(group, dict):
+                continue
+            segments = [seg for seg in group.get("segments") or [] if isinstance(seg, dict)]
+            buckets = {}
+            for account in group.get("accounts") or []:
+                if not isinstance(account, dict):
+                    continue
+                number = account.get("bankAccount") if isinstance(account.get("bankAccount"), str) else ""
+                number = number.strip()
+                chosen = []
+                for seg in segments:
+                    start = seg.get("effectiveDate") if isinstance(seg.get("effectiveDate"), str) else ""
+                    key = (number, start)
+                    if key in blocked and key not in allowed:
+                        continue
+                    chosen.append(dict(seg))
+                if not chosen:
+                    continue
+                identity = tuple(seg.get("segmentId") for seg in chosen)
+                buckets.setdefault(identity, {"accounts": [], "segments": chosen})
+                buckets[identity]["accounts"].append(dict(account))
+            original_id = group.get("groupId") if isinstance(group.get("groupId"), str) else ""
+            for index, bucket in enumerate(buckets.values()):
+                item = dict(group)
+                item["accounts"] = bucket["accounts"]
+                item["segments"] = bucket["segments"]
+                if index == 0 and original_id:
+                    item["groupId"] = original_id
+                else:
+                    item["groupId"] = val.uuid_id()
+                kept_groups.append(item)
+        draft["groups"] = kept_groups
+
+    def _register_recognized_groups(self,con,sid,draft,*,prior_versions=None,hold_on_overlap=True):
         if draft.get("unassigned"):
             for clause in draft["unassigned"]:
                 self._task(con,sid,clause)
@@ -1488,6 +1702,17 @@ class WorkbenchStore:
         groups=draft.get("groups") or []
         if not groups:
             return
+        if hold_on_overlap and prior_versions is None and not draft.get("registeredGroups"):
+            conflicts = self._overlap_conflicts(con, sid, draft)
+            if conflicts:
+                draft["overwriteConfirm"] = conflicts
+                con.execute("UPDATE wb_drafts SET draft=? WHERE source_id=?", (val.json_text(draft), sid))
+                return
+            self._retain_overwrite_groups(con, sid, draft, ())
+            groups = draft.get("groups") or []
+            if not groups:
+                con.execute("UPDATE wb_drafts SET draft=? WHERE source_id=?", (val.json_text(draft), sid))
+                return
         # A partially recognized group remains editable and cannot partially commit its siblings.
         con.execute("SAVEPOINT recognized_groups")
         try:
@@ -2050,21 +2275,96 @@ class WorkbenchStore:
 
     def delete_letter(self,letter_id,version,*,actor):
         with self.connection(True) as con:
-            before = self._checked(con,letter_id,version)
-            numbers = self._copy_numbers(con,before["sourceId"]) | self._numbers(before)
-            bindings = self._bindings(con,numbers)
-            for a in before["accounts"]:
-                self._tomb(con,"account",a["accountId"],letter_id,a)
-                con.execute("DELETE FROM wb_account_evidence WHERE account_id=?",(a["accountId"],))
-            for s in before["segments"]:
-                self._tomb(con,"segment",s["segmentId"],letter_id,s)
-            self._tomb(con,"letter",letter_id,before["sourceId"],before)
-            con.execute("DELETE FROM wb_letter_attestations WHERE letter_id=?",(letter_id,))
-            for table in ("wb_anchors","accounts","segments","letters"):
-                con.execute(f"DELETE FROM {table} WHERE letter_id=?",(letter_id,))
-            self.audit(con,actor,"delete",letter_id,before,None)
-            related=self._invalidate_copies(con,letter_id) if actor=='admin' else set()
-            self._rematch(con,numbers,actor,"delete",{letter_id}|related,bindings)
+            self._remove_letter(con, self._checked(con,letter_id,version), actor)
+
+    def _remove_letter(self, con, before, actor):
+        letter_id = before["letterId"]
+        numbers = self._copy_numbers(con,before["sourceId"]) | self._numbers(before)
+        bindings = self._bindings(con,numbers)
+        for a in before["accounts"]:
+            self._tomb(con,"account",a["accountId"],letter_id,a)
+            con.execute("DELETE FROM wb_account_evidence WHERE account_id=?",(a["accountId"],))
+        for s in before["segments"]:
+            self._tomb(con,"segment",s["segmentId"],letter_id,s)
+        self._tomb(con,"letter",letter_id,before["sourceId"],before)
+        con.execute("DELETE FROM wb_letter_attestations WHERE letter_id=?",(letter_id,))
+        for table in ("wb_anchors","accounts","segments","letters"):
+            con.execute(f"DELETE FROM {table} WHERE letter_id=?",(letter_id,))
+        self.audit(con,actor,"delete",letter_id,before,None)
+        related=self._invalidate_copies(con,letter_id) if actor=='admin' else set()
+        self._rematch(con,numbers,actor,"delete",{letter_id}|related,bindings)
+
+    def _supersede_rates(self, con, conflicts, actor):
+        grouped = {}
+        for item in conflicts:
+            if not isinstance(item, dict):
+                continue
+            lid, aid, day = item.get("letterId"), item.get("accountId"), item.get("period")
+            if not isinstance(lid, str) or not isinstance(aid, str) or not isinstance(day, str):
+                continue
+            grouped.setdefault(lid, {}).setdefault(aid, set()).add(day)
+        for lid, by_account in grouped.items():
+            try:
+                letter = self._letter(con, lid, local_values=True)
+            except WorkbenchError:
+                continue
+            if letter.get("removedDuplicate"):
+                continue
+            account_ids = [a["accountId"] for a in letter["accounts"]]
+            days = set()
+            for values in by_account.values():
+                days |= values
+            drop_days = {day for day in days if account_ids and all(day in by_account.get(aid, ()) for aid in account_ids)}
+            detach = {aid for aid, values in by_account.items() if any(day not in drop_days for day in values)}
+            remaining_segments = [s for s in letter["segments"] if s["effectiveDate"] not in drop_days]
+            remaining_accounts = [a for a in letter["accounts"] if a["accountId"] not in detach]
+            if not remaining_accounts or not remaining_segments:
+                self._remove_letter(con, letter, actor)
+                continue
+            if not drop_days and not detach:
+                continue
+            before_numbers = self._numbers(letter)
+            after = self._write_group(con, letter["sourceId"], lid, {
+                "bank": letter["bank"], "accounts": remaining_accounts, "segments": remaining_segments,
+                "anchors": [], "action": "SAVE"}, letter, allow_remove=True)
+            self.audit(con, actor, "save", lid, letter, after)
+            self._rematch(con, before_numbers | self._numbers(after), actor, "save", {lid})
+
+    def resolve_overwrite(self, source_id, accept, *, actor):
+        sid = val.identifier(source_id, "sourceId")
+        if accept is not True and accept is not False:
+            val.invalid("请确认是否覆盖", "accept")
+        with self.connection(True) as con:
+            if con.execute("SELECT 1 FROM wb_discarded_sources WHERE workspace_id=? AND source_id=?",
+                           (self.workspace, sid)).fetchone():
+                return {"accepted": False, "resolved": True}
+            raw = self._raw(con, sid)
+            conflicts = raw.get("overwriteConfirm") or []
+            if not isinstance(conflicts, list) or not conflicts:
+                saved = con.execute("SELECT 1 FROM letters WHERE workspace_id=? AND source_id=?",
+                                    (self.workspace, sid)).fetchone()
+                return {"accepted": bool(saved), "resolved": True}
+            raw.pop("overwriteConfirm", None)
+            con.execute("UPDATE wb_drafts SET draft=?,pending=0 WHERE workspace_id=? AND source_id=?",
+                        (val.json_text(raw), self.workspace, sid))
+            if not accept:
+                if con.execute("SELECT 1 FROM letters WHERE workspace_id=? AND source_id=?",
+                               (self.workspace, sid)).fetchone():
+                    conflict("利率函已登记，不能撤回这次上传")
+                con.execute("INSERT INTO wb_discarded_sources VALUES (?,?,?,?)",
+                            (self.workspace, sid, actor, utcnow()))
+                self.audit(con, actor, "discardDraft", sid, None, {"discarded": True, "overwrite": False})
+                return {"accepted": False, "resolved": True}
+            fresh = self._raw(con, sid)
+            applied = self._apply_confirmed_rates(con, sid, fresh, conflicts, actor)
+            self._retain_overwrite_groups(con, sid, fresh, ())
+            con.execute("UPDATE wb_drafts SET draft=?,pending=0 WHERE workspace_id=? AND source_id=?",
+                        (val.json_text(fresh), self.workspace, sid))
+            self._register_recognized_groups(con, sid, fresh, hold_on_overlap=False)
+            if not applied and not fresh.get("registeredGroups") and not con.execute(
+                    "SELECT 1 FROM letters WHERE workspace_id=? AND source_id=?", (self.workspace, sid)).fetchone():
+                conflict("新的利率函还不能登记，请先补全后再覆盖")
+            return {"accepted": True, "resolved": True}
 
     def _account_change(self,con,lid,aid,version,payload,action,actor):
         before = self._checked(con,lid,version)

@@ -877,12 +877,20 @@ def _compare_transactions(slots, transactions):
         actual = tx['effective_date']
         choices = periods[actual]
         if not choices:
-            yield _Comparison(tx, 'DATE_OUTSIDE_PERIOD' if origins else 'SEGMENT_RECOGNITION_ERROR')
+            maintenance = _iso_day(tx.get('business_day'))
+            if origins and maintenance and actual > maintenance:
+                yield _Comparison(tx, 'MISSING_LETTER')
+            else:
+                yield _Comparison(tx, 'DATE_OUTSIDE_PERIOD' if origins else 'SEGMENT_RECOGNITION_ERROR')
             continue
         if len(choices) > 1:
             yield _Comparison(tx, 'REVIEW_REQUIRED', alternatives=tuple(s for s,_ in choices))
             continue
         slot, period_start = choices[0]
+        maintenance = _iso_day(tx.get('business_day'))
+        if maintenance and actual > maintenance and actual != period_start:
+            yield _Comparison(tx, 'MISSING_LETTER', slot)
+            continue
         fields, expected = _compare_values(tx,period_start,slot['end'],slot['rate'])
         if not slot['account']['product_code'] or not _known_rule(slot['segment']) or (slot['basis_issue'] and not slot['numeric_proven'] and not fields):
             status = 'REVIEW_REQUIRED'
@@ -1113,6 +1121,9 @@ def _report(con, workspace, *, file_view=False):
             continue
         for comparison in _compare_transactions(by_number[number],rows):
             tx = comparison.tx
+            if comparison.result == 'MISSING_LETTER' and comparison.slot:
+                extra_rows[comparison.slot['account']['account_id']].append(_unassigned_row(comparison))
+                continue
             if comparison.slot:
                 bindings[comparison.slot['key']].append(comparison)
                 taken.add(tx['transaction_id'])
@@ -1271,7 +1282,7 @@ def list_ledger(store, query):
         page, size = int(_arg(query,'page',1)), int(_arg(query,'pageSize',6))
     except (TypeError,ValueError):
         raise WorkbenchError(422,'INVALID_QUERY','分页参数无效') from None
-    if page < 1 or size not in (6,12,24) or view not in ('ALL','DIFFERENCES','PENDING_REVIEW') or diff not in ('ALL','MISMATCH','MATCH','MISSING_TRANSACTION','MISSING_LETTER','MISSING_ACCOUNT'):
+    if page < 1 or size not in (6,12,24) or view not in ('ALL','DIFFERENCES','PENDING_REVIEW','OVERVIEW') or diff not in ('ALL','MISMATCH','MATCH','MISSING_TRANSACTION','MISSING_LETTER','MISSING_ACCOUNT'):
         raise WorkbenchError(422,'INVALID_QUERY','筛选或分页参数无效')
     if diff in ('MISSING_ACCOUNT','MISSING_LETTER'):
         view = 'ALL'
@@ -1286,7 +1297,7 @@ def list_ledger(store, query):
                 not g['pendingAssignment'] and not g['accountCount'] and not g['segments']):
             continue
         if g['kind']=='MISSING_LETTER':
-            if view=='PENDING_REVIEW' or diff not in ('ALL','MISSING_LETTER','MISSING_ACCOUNT'):
+            if view in ('OVERVIEW','PENDING_REVIEW') or diff not in ('ALL','MISSING_LETTER','MISSING_ACCOUNT'):
                 continue
             if diff=='MISSING_ACCOUNT' and g['rows'][0]['result']!='MISSING_LETTER':
                 continue
@@ -1307,11 +1318,19 @@ def list_ledger(store, query):
             rows = [r for r in a['rows'] if (diff=='ALL' or diff==r.get('numericResult',r['result'])) and
                     (view!='DIFFERENCES' or r.get('numericResult',r['result']) not in ('MATCH','REVIEW_REQUIRED')
                     or (r['result']=='REVIEW_REQUIRED' and not r.get('numericResult') and r['transactionId']))]
-            if rows or (g.get('draftOnly') and diff=='ALL' and view!='DIFFERENCES'):
+            # 全部记录只跟已导入交易表走，函上多出来的段不进入这个页签。
+            if view=='ALL':
+                rows = [r for r in rows if r.get('transactionId')]
+            if rows or (g.get('draftOnly') and diff=='ALL' and view=='PENDING_REVIEW'):
                 hits.append(dict(account=acct,rows=rows))
                 seg_count += len(rows)
-        if hits or (not g['accounts'] and group_match and diff=='ALL' and view!='DIFFERENCES'):
-            filtered.append(dict(g,accounts=hits))
+        if hits or (not g['accounts'] and group_match and diff=='ALL' and view=='PENDING_REVIEW'):
+            shown = dict(g,accounts=hits)
+            if view=='ALL':
+                used = {r.get('segmentId') for item in hits for r in item['rows'] if r.get('segmentId')}
+                shown['segments'] = [s for s in (g.get('segments') or []) if s.get('segmentId') in used]
+                shown['accountCount'] = len(hits)
+            filtered.append(shown)
     if not file_view:
         page = min(page,max(1,(len(filtered)+size-1)//size))
         return dict(recognitionPending=pending,page=page,pageSize=size,totalGroups=len(filtered),
@@ -1431,12 +1450,12 @@ def _prior_rows(current, proposed):
     return reserved, by_slot
 
 
-def _merge_transactions(con,ws,number,slots,existing,incoming):
+def _merge_transactions(con,ws,number,slots,existing,incoming,replace_keys=(),allow_keys=()):
     """Compare every incoming row independently before applying the protected replacements."""
     current = list(_compare_transactions(slots,existing))
     proposed = list(_compare_transactions(slots,incoming))
     reserved, by_slot = _prior_rows(current, proposed)
-    differences, applied, archived = [], [], []
+    differences, applied, archived, revoked = [], [], [], []
     adopted = set()
     discard = {m.tx['transaction_id'] for m in current if not m.slot}
     matched = reviews = 0
@@ -1450,7 +1469,8 @@ def _merge_transactions(con,ws,number,slots,existing,incoming):
         matched += m.result in ('MATCH','MISMATCH')
         reviews += m.result=='REVIEW_REQUIRED'
         prior = reserved.get(tx['transaction_id'])
-        if m.fields and by_slot.get(key):
+        identity = ((tx.get('related_party_type') or '').strip(), number, tx.get('effective_date') or '')
+        if m.fields and by_slot.get(key) and identity not in replace_keys and identity not in allow_keys:
             # An extra discrepant row cannot overwrite another incoming row or
             # erase its previous business evidence if all old rows are reserved.
             prior = prior or by_slot[key][0]
@@ -1464,7 +1484,20 @@ def _merge_transactions(con,ws,number,slots,existing,incoming):
             continue
         applied.append(tx)
         if prior:
-            discard.add(prior.tx['transaction_id'])
+            prior_tx = prior.tx
+            prior_identity = ((prior_tx.get('related_party_type') or '').strip(), number, prior_tx.get('effective_date') or '')
+            if not (identity in allow_keys and prior_identity != identity):
+                discard.add(prior.tx['transaction_id'])
+                if identity in replace_keys and prior_identity == identity and m.result != 'MATCH':
+                    revoked.append((prior_tx.get('legacy_document_id'), prior_tx['transaction_id']))
+        elif identity in replace_keys or identity in allow_keys:
+            for old in by_slot.get(key, ()):
+                old_tx = old.tx
+                old_identity = ((old_tx.get('related_party_type') or '').strip(), number, old_tx.get('effective_date') or '')
+                if old_identity == identity:
+                    discard.add(old_tx['transaction_id'])
+                    if identity in replace_keys and m.result != 'MATCH':
+                        revoked.append((old_tx.get('legacy_document_id'), old_tx['transaction_id']))
         if slot and m.result in ('MATCH','MISMATCH'):
             adopted.add(slot['letter']['letter_id'])
     con.executemany('INSERT INTO wb_import_rows VALUES (?,?,?,?,?)',archived)
@@ -1472,17 +1505,98 @@ def _merge_transactions(con,ws,number,slots,existing,incoming):
         con.executemany('DELETE FROM transactions WHERE workspace_id=? AND transaction_id=?',((ws,tid) for tid in discard))
         con.executemany('INSERT INTO transactions VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                         ((ws,t['transaction_id'],t['legacy_document_id'],1,*[t[k] for k in _TRANSACTION_FIELDS]) for t in applied))
-    return matched,reviews,differences,adopted
+    return matched,reviews,differences,adopted,revoked
 
 
-def import_transactions(store, filename, raw, key, actor, *, now=None):
+def _future_unconfigured(con, workspace, rows, day):
+    """Future effective dates that are not a saved letter period start for that account."""
+    if not day:
+        return []
+    letters, accounts, segments, _, _ = _read(con, workspace)
+    numbers = {(row[1] or '').strip() for row in rows}
+    slots = _slots(letters, accounts, segments, numbers, include_review=True)
+    configured = {}
+    for number, items in slots.items():
+        dates = set()
+        for slot in items:
+            if not slot.get('has_origin', True):
+                continue
+            start = slot.get('start') or ''
+            end = slot.get('end')
+            if not start or (end and end <= start):
+                continue
+            dates.add(start)
+        configured[number] = dates
+    found, seen = [], set()
+    for row in rows:
+        ordinal = row[0]
+        account, party, start = (row[1] or '').strip(), (row[2] or '').strip(), row[5] or ''
+        if not start or start <= day or start in configured.get(account, ()):
+            continue
+        key = (ordinal, party, account, start)
+        if key in seen:
+            continue
+        seen.add(key)
+        found.append({'row': ordinal, 'party': party, 'account': account, 'effectiveDate': start})
+    found.sort(key=lambda item: item['row'])
+    return found
+
+
+def _consistent_reimports(con, workspace, rows):
+    """Rows whose party, account and effective date already reconciled as a match."""
+    letters, accounts, segments, transactions, _ = _read(con, workspace)
+    slots = _slots(letters, accounts, segments, include_review=True)
+    matched = {}
+    for number, txs in transactions.items():
+        for item in _compare_transactions(slots[number], txs):
+            if item.result != 'MATCH':
+                continue
+            tx = item.tx
+            party = (tx.get('related_party_type') or '').strip()
+            account = (tx.get('bank_account') or number or '').strip()
+            start = tx.get('effective_date') or ''
+            if party and account and start:
+                matched.setdefault((party, account, start), True)
+    conflicts, seen = [], set()
+    for row in rows:
+        party, account, start = (row[2] or '').strip(), (row[1] or '').strip(), row[5] or ''
+        key = (party, account, start)
+        if key in matched and key not in seen:
+            seen.add(key)
+            conflicts.append({'party': party, 'account': account, 'effectiveDate': start})
+    return conflicts
+
+
+def import_transactions(store, filename, raw, key, actor, *, now=None, replace_matched=None, ack_future=False, operations=None):
     filename = clean_filename(filename)
     stamp = now if isinstance(now,str) else (now or datetime.now(timezone.utc)).isoformat()
     day = _iso_day(business_day(stamp))
     digest = sha256(raw).hexdigest()
     with store.connection(write=True) as con:
+        parsed = parse_file(raw, filename)
+        future_rows = _future_unconfigured(con, store.workspace, parsed, day)
+        conflicts = _consistent_reimports(con, store.workspace, parsed)
+        if future_rows and not ack_future:
+            preview = dict(needsFutureConfirm=True, needsConfirm=bool(conflicts), filename=filename,
+                           importedRows=len(parsed), futureRows=future_rows)
+            if conflicts:
+                preview['conflicts'] = conflicts
+            return preview
+        if conflicts and replace_matched is None:
+            return dict(needsConfirm=True, filename=filename, importedRows=len(parsed), conflicts=conflicts)
         def write():
-            rows = parse_file(raw,filename)
+            kept_rows = []
+            rows = parsed
+            if conflicts and replace_matched is False:
+                blocked = {(item['party'], item['account'], item['effectiveDate']) for item in conflicts}
+                kept_rows = [row for row in parsed if ((row[2] or '').strip(), (row[1] or '').strip(), row[5] or '') in blocked]
+                rows = [row for row in parsed if ((row[2] or '').strip(), (row[1] or '').strip(), row[5] or '') not in blocked]
+            if not rows:
+                _, stats, _ = _report(con, store.workspace, file_view=True)
+                return dict(needsConfirm=False, importId=None, filename=filename, businessDay=day,
+                            importedRows=len(parsed), appliedRows=0, matchedRows=0, reviewRequiredRows=0,
+                            missingAccountRows=0, unmatchedRows=0, retainedRows=0, retainedDifferences=[],
+                            keptMatchedRows=len(kept_rows), statistics=stats)
             batch = uuid4().hex
             letters,accounts,segments,transactions,_ = _read(con,store.workspace)
             incoming = defaultdict(list)
@@ -1498,10 +1612,13 @@ def import_transactions(store, filename, raw, key, actor, *, now=None):
             known_numbers = {a['bank_account'] for group in letters for a in accounts[group['letter_id']]}
             no_saved_account = {tx['transaction_id'] for number,items in incoming.items() if number not in known_numbers for tx in items}
             matched = review_count = 0
-            differences = []
+            differences, revoked = [], []
+            replace_keys = {(item['party'], item['account'], item['effectiveDate']) for item in conflicts} if replace_matched is True else ()
+            allow_keys = {(item['party'], item['account'], item['effectiveDate']) for item in future_rows} if ack_future else ()
             for number,items in incoming.items():
-                n,n_review,skipped,adopted_letters = _merge_transactions(con,store.workspace,number,by_number[number],
-                                                           transactions[number],items)
+                n,n_review,skipped,adopted_letters,dropped = _merge_transactions(con,store.workspace,number,by_number[number],
+                                                           transactions[number],items,replace_keys,allow_keys)
+                revoked.extend(dropped)
                 matched+=n
                 review_count+=n_review
                 differences.extend(skipped)
@@ -1514,6 +1631,7 @@ def import_transactions(store, filename, raw, key, actor, *, now=None):
                 con.execute('UPDATE letters SET version=version+1 WHERE workspace_id=? AND letter_id=?',(store.workspace,ident))
                 store.audit(con,actor,'IMPORT_REMATCH',ident,dict(old),dict(version=old['version']+1,review_status=old['review_status'],batch=batch))
             rematch(con,store.workspace,changed,actor=actor,reason='import',touched_letter_ids=ids)
+            postings.revoke(con, store.workspace, operations, revoked)
             groups,stats,_ = _report(con,store.workspace,file_view=True)
             # Drafts are visible to operators while approval and posting remain separate.
             missing_ids = {r['transactionId'] for g in groups if g['kind']=='MISSING_LETTER' for r in g['rows']}
@@ -1523,10 +1641,16 @@ def import_transactions(store, filename, raw, key, actor, *, now=None):
                             if r.get('comparisonOnly') and r['result']!='DATE_OUTSIDE_PERIOD'}
             review_count += len(no_saved_account & needs_review - missing_ids)
             differences.sort(key=lambda r:r['sourceRow'])
-            return dict(importId=batch,filename=filename,businessDay=day,importedRows=len(rows),appliedRows=len(rows)-len(differences),
+            receipt = dict(importId=batch,filename=filename,businessDay=day,importedRows=len(parsed),appliedRows=len(rows)-len(differences),
                         matchedRows=matched,reviewRequiredRows=review_count,missingAccountRows=unknown_count,unmatchedRows=len(rows)-matched-review_count,retainedRows=len(differences),
                         retainedDifferences=differences,statistics=stats)
-        return store.idempotent(con,'importTransactions',key,{'filename':filename,'sha256':digest},write)
+            if kept_rows:
+                receipt['keptMatchedRows'] = len(kept_rows)
+            return receipt
+        request = {'filename':filename,'sha256':digest,'replaceMatched':replace_matched}
+        if ack_future:
+            request['ackFuture'] = True
+        return store.idempotent(con,'importTransactions',key,request,write)
 
 
 def latest_transaction_import(store):
@@ -1562,5 +1686,26 @@ def deliver(store,operations):
     return postings.deliver(store,operations)
 
 
+def _matched_ledger_keys(store):
+    keys = set()
+    with store.connection() as con:
+        letters, accounts, segments, transactions, _ = _read(con, store.workspace)
+        slots = _slots(letters, accounts, segments, include_review=True)
+        for number, txs in transactions.items():
+            for item in _compare_transactions(slots[number], txs):
+                if item.result != 'MATCH':
+                    continue
+                tx = item.tx
+                account = (tx.get('bank_account') or number or '').strip()
+                day = (tx.get('effective_date') or '').replace('-', '')
+                try:
+                    rate = Decimal(str(tx.get('annual_rate_pct')))
+                except (InvalidOperation, TypeError, ValueError):
+                    continue
+                if account and day and rate.is_finite():
+                    keys.add((account, day, rate))
+    return keys
+
+
 def success_ledger(store,operations,query,*,export=False):
-    return postings.success_ledger(store,operations,query,export=export)
+    return postings.success_ledger(store,operations,query,export=export,consistent=_matched_ledger_keys(store))

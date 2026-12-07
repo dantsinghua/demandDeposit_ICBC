@@ -10,6 +10,9 @@ const isCurrent = state => editor === state && el('modal').open;
 const sourcePath = id => '/sources/' + encodeId(id);
 const letterPath = id => '/letters/' + encodeId(id);
 const editingAccount = mode => mode === 'account' || mode === 'addAccount';
+const segmentStamp = group => JSON.stringify((group.segments || []).map(s => ({
+  segmentId: s.segmentId, effectiveDate: s.effectiveDate || '', annualRatePct: String(s.annualRatePct == null ? '' : s.annualRatePct)
+})));
 const creating = state => state.mode === 'source';
 
 function groupDraft(group) {
@@ -38,6 +41,11 @@ function renderFields() {
   if (editingAccount(state.mode)) {
     const account=group.accounts.find(a=>a.accountId===state.accountId);
     html=account ? '<h3>产品户信息</h3>'+accountMarkup(account) : '';
+    if (account && state.mode==='account' && !state.draftRow && group.segments.length) {
+      html+='<h3>适用利率段</h3>'+group.segments.map((s,i)=>'<div class="seg"><div class="segTop"><b>第 '+(i+1)+' 段</b></div>'+
+        fieldMarkup(s.segmentId+'.effectiveDate','生效日期',s.effectiveDate,'date')+
+        fieldMarkup(s.segmentId+'.annualRatePct','年利率（%）',s.annualRatePct,'number')+'</div>').join('');
+    }
   } else {
     if (state.groups.length>1) {
       html+='<label>适用组<select id="edit-group">'+state.groups.map((g,i)=>
@@ -524,6 +532,7 @@ async function openEditor(mode, group, accountId=null) {
     clause:null,poll:null,analysisPending:Boolean(group?.analysisPending),review:group||{},activeKey:null,previewVersion:0,keys:new Map()};
   editor=state;
   el('mTitle').textContent=mode==='source'&&!group.pendingAssignment?'补全利率函':{file:'修改文件设置',account:'修改产品户',addAccount:'添加产品户',source:'确认条款归属'}[mode];
+  el('modal').classList.toggle('fit', editingAccount(mode));
   el('formLabel').textContent=editingAccount(mode)?'产品户信息':'文件设置';
   documentLabel(state);el('fields').replaceChildren();
   el('save').textContent='保存';el('verify').hidden=mode!=='file';
@@ -563,6 +572,7 @@ async function openEditor(mode, group, accountId=null) {
       updateReview(state,info);state.analysisPending=Boolean(info.analysisPending);
       state.originallyMissingCodes=new Set((info.accounts||[]).filter(a=>!a.productCode).map(a=>a.accountId));
       const selected=groupDraft(info);state.sourceId=info.sourceId;state.filename=info.filename;state.groups=[selected];
+      state.segmentStamp=segmentStamp(selected);
       state.unassigned=info.unassigned||[];
       if(mode==='addAccount'){
         const a=freshAccount();selected.accounts.push(a);state.accountId=a.accountId;
@@ -640,6 +650,9 @@ async function saveEditor(action) {
     }else if(editingAccount(state.mode)){
       const add=state.mode==='addAccount';
       const values=hydrateGroup(state,group,'SAVE');
+      if(!add && !state.draftRow && segmentStamp(group)!==state.segmentStamp){
+        result=await workbench.request(letterPath(group.letterId),{method:'PUT',version:group.version,json:values});
+      }else{
       const selected=values.accounts.find(a=>a.accountId===state.accountId);
       const {accountId,...fields}=selected;
       fields.anchors=values.anchors.filter(a=>a.fieldKey.startsWith(accountId+'.')).map(a=>
@@ -647,6 +660,7 @@ async function saveEditor(action) {
       const path=state.draftRow?draftAccountPath(state.sourceId,group.groupId,accountId):letterPath(group.letterId)+'/accounts'+(add?'':'/'+encodeId(accountId));
       result=await workbench.request(path,{method:add?'POST':'PUT',version:state.draftRow?state.draftVersion:group.version,json:fields,
         key:add?stableSubmission(state,path,fields):undefined});
+      }
     }else{
       const payload=hydrateGroup(state,group,action);
       if(resolutions.length)payload.resolutions=resolutions;

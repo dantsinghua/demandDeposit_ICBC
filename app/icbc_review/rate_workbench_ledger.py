@@ -1,5 +1,6 @@
 """Durable workbench posting evidence and idempotent delivery to the existing success ledger."""
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 import json
 import sqlite3
 
@@ -133,6 +134,27 @@ def _through(store, operations, ceiling):
                             ((store.workspace,event['seq']) for event in events))
 
 
+def revoke(con, workspace, operations, rows):
+    """Drop success-ledger rows for transactions that are no longer consistent."""
+    pending = []
+    for batch, tid in rows:
+        if not isinstance(batch, str) or not isinstance(tid, str) or not batch or not tid or len(batch) > 80 or len(tid) > 80:
+            continue
+        if any(c not in '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-' for c in batch + tid):
+            continue
+        like = tid.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_') + ':%'
+        con.execute("""DELETE FROM wb_posting_events WHERE workspace_id=? AND batch_id=?
+                       AND (transaction_id=? OR transaction_id LIKE ? ESCAPE '\\')""",
+                    (workspace, batch, tid, like))
+        pending.append((batch, tid, like))
+    if not operations or not pending:
+        return
+    with operations.connection(True) as ops:
+        for batch, tid, like in pending:
+            ops.execute("""DELETE FROM postings WHERE source='workbench' AND batch=?
+                           AND (row_key=? OR row_key LIKE ? ESCAPE '\\')""", (batch, tid, like))
+
+
 def deliver(store,operations):
     with store.connection() as con:
         ceiling = con.execute('SELECT coalesce(max(seq),0) FROM wb_posting_events WHERE workspace_id=? AND delivered=0',
@@ -144,10 +166,30 @@ def deliver(store,operations):
             raise WorkbenchError(503,'POSTING_PENDING','成功台账正在同步，请稍后重试') from exc
 
 
-def success_ledger(store,operations,query,*,export=False):
+def _ledger_rate(value):
+    try:
+        rate = Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError):
+        return None
+    return rate if rate.is_finite() else None
+
+
+def _ledger_still_consistent(row, consistent):
+    sources = row.get('sources') or []
+    if not any(isinstance(item, dict) and item.get('source_kind') == 'workbench' for item in sources):
+        return True
+    account = (row.get('account') or '').strip()
+    day = (row.get('effective_date') or '').replace('-', '')
+    rate = _ledger_rate(row.get('rate'))
+    return bool(account and day and rate is not None and (account, day, rate) in consistent)
+
+
+def success_ledger(store,operations,query,*,export=False,consistent=None):
     deliver(store,operations)
     history = query.get('history','')
     rows = operations.ledger(history=history=='1' or history==['1'])
+    if consistent is not None:
+        rows = [row for row in rows if _ledger_still_consistent(row, consistent)]
     # The original rows and frozen department remain intact. Emit the agreed
     # nine columns from a separate read projection, including old records.
     values = [dict(r,department='',institution_display=r['institution'],

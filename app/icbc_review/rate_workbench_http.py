@@ -139,6 +139,9 @@ class WorkbenchHttp:
             if ext != ('jpg' if declared=='jpeg' else declared):
                 raise RequestError(422,'INVALID_FILE_TYPE','文件内容与扩展名不一致')
             return response(201,self.store.upload_source(name,data,ext,lambda path,sid: blank(path,sid,self.app.ocr),key=key,actor=actor))
+        if len(parts)==3 and parts[0]=='sources' and parts[2]=='overwrite' and method=='POST':
+            payload=read_json(headers,body)
+            return response(200,self.store.resolve_overwrite(parts[1],payload.get('accept'),actor=actor))
         if len(parts)==2 and parts[0]=='sources' and method=='DELETE':
             self.store.discard_source(parts[1],version(headers),actor=actor)
             return response(204,b'')
@@ -183,7 +186,14 @@ class WorkbenchHttp:
             return response(200,comparisons.latest_transaction_import(self.store))
         if parts==['transactions','import'] and method=='POST':
             name,data=read_file(headers.get('content-type',''),body)
-            return response(200,comparisons.import_transactions(self.store,name,data,key,actor,now=datetime.fromtimestamp(self.app.clock(),timezone.utc)))
+            choice=query.get('replace',[None])
+            if len(choice)!=1 or choice[0] not in (None,'1','0'):
+                raise RequestError(422,'INVALID_QUERY','请确认是否重新导入')
+            future=query.get('ackFuture',[None])
+            if len(future)!=1 or future[0] not in (None,'1'):
+                raise RequestError(422,'INVALID_QUERY','请确认未来生效时间')
+            replace_matched=None if choice[0] is None else choice[0]=='1'
+            return response(200,comparisons.import_transactions(self.store,name,data,key,actor,now=datetime.fromtimestamp(self.app.clock(),timezone.utc),replace_matched=replace_matched,ack_future=future[0]=='1',operations=self.operations))
         if parts==['transactions','template'] and method=='GET':
             return response(200,comparisons.transaction_template(self.store),MIME_XLSX,
                             {'Content-Disposition':content_disposition('交易表导入模板.xlsx')})

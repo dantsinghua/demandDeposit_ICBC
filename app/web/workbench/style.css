@@ -65,8 +65,13 @@ main:has(.ledger){flex:1 1 0;min-height:0;width:100%;display:grid;grid-template-
 @media(max-width:480px){#fields .batchAccount{grid-template-columns:1fr}}
 #viewer .docPage mark.sel{background:#ffd88c;color:#371322;outline:2px solid #b32142;outline-offset:2px;border-radius:2px;box-shadow:0 0 0 5px #bb29421c;box-decoration-break:clone}
 #viewer .docPage .box.sel{background:#ffc55944;outline:3px solid #af193c;box-shadow:0 0 0 4px #fff9;border-radius:2px}
+#modal.fit{height:auto}
+#modal.fit #editor{height:auto}
+#modal.fit .split{flex:none;overflow:visible}
+#modal.fit #viewer{flex:none;height:auto;max-height:46vh;min-height:160px}
+#modal.fit .formSide{overflow:visible}
 
-.ledger .missingHead td{background:linear-gradient(100deg,#f7e8eb,#fdfafa);box-shadow:inset 3px 0 #a74254}.missingHead .branch strong{color:#91384b}.missingRecord td{color:#938a8c}.missingRecord .orphanBadge{background:#f6e5e9;color:#91384b;white-space:nowrap}
+.ledger .missingHead td{background:linear-gradient(100deg,#f7e8eb,#fdfafa);box-shadow:inset 3px 0 #a74254}.missingHead .branch strong{color:#91384b}.missingRecord td{color:#938a8c}.missingRecord .orphanBadge,.ledger .status.orphanBadge{background:#f6e5e9;color:#91384b;white-space:nowrap}
 
 .ledger .fileHead{min-width:0;flex-wrap:wrap}
 .ledger .fileHead .branch{min-width:0;max-width:100%}
@@ -75,6 +80,30 @@ main:has(.ledger){flex:1 1 0;min-height:0;width:100%;display:grid;grid-template-
 .ledger .foldedIdentity>.branch{grid-column:1/-1;display:grid;grid-template-columns:18px minmax(0,1fr);column-gap:12px}
 .ledger .fileMeta{grid-column:2;display:flex;flex-wrap:wrap;align-items:center;gap:4px 10px}
 .ledger .fileMeta>*{flex:none;margin:0}
+.tools nav{display:flex;flex-wrap:wrap;gap:8px}
+.ledger td.branchName{vertical-align:middle;text-align:center;background:#faf7f8}
+.ledger tr.branchDetail td.accountCell{text-align:left;padding-left:18px;vertical-align:middle}
+.ledger tr.branchDetail td.rowops{vertical-align:middle}
+.ledger tr.fileSegment td.summaryPeriod{vertical-align:middle;text-align:center;padding-left:8px}
+.summaryRate{display:inline-flex;align-items:center;justify-content:center;gap:8px}
+.summaryRate button{font-size:13px;padding:4px 8px;color:#90223b;background:white;border-color:#e5d8dc}
+#rateEdit{width:min(440px,92vw)}
+#rateEdit form{padding:22px 22px 16px}
+#rateEdit h2{margin:0 0 8px;font-size:18px}
+#rateEdit p{margin:0 0 14px;color:#6d6166;font-size:14px}
+#rateEdit label{display:block;font-size:14px;color:#655860}
+#rateEdit input{display:block;width:100%;margin-top:4px;border:1px solid #ded7da;border-radius:7px;padding:8px;font:inherit}
+#overwrite{width:min(560px,92vw)}
+#overwrite form{padding:22px 22px 16px}
+#overwrite h2{margin:0 0 12px;font-size:18px}
+#overwrite p,#reimport p,#futureRate p{margin:0 0 10px;color:#3f383b;font-size:14px;line-height:1.6}
+#reimport{width:min(560px,92vw)}
+#reimport form{padding:22px 22px 16px}
+#reimport h2{margin:0 0 12px;font-size:18px}
+#futureRate{width:min(640px,92vw)}
+#futureRate form{padding:22px 22px 16px}
+#futureRate h2{margin:0 0 12px;font-size:18px}
+#futureRateBody{max-height:50vh;overflow:auto}
 .rateWorkbench .productLine{flex-wrap:wrap;row-gap:2px}
 .rateWorkbench .productLine>*,.rateWorkbench td>small.fileInfo{max-width:100%;white-space:normal;overflow-wrap:anywhere}
 
@@ -89,6 +118,9 @@ main:has(.ledger){flex:1 1 0;min-height:0;width:100%;display:grid;grid-template-
 .ident .accountOpeningBank{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 
 .resultReason{display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#794c55;font-size:.82em;line-height:1.45;margin-top:3px}
+.rateGap{display:flex;flex-direction:column;align-items:center;gap:1px;margin-top:4px;color:#9a2341;font-size:12px;line-height:1.35}
+.rateGap span{white-space:nowrap}
+#reasonTip{position:fixed;z-index:40;max-width:320px;padding:8px 10px;background:#30272b;color:#fff;border-radius:8px;font-size:13px;line-height:1.45;pointer-events:none;box-shadow:0 8px 24px #0000002e}
 #uploadQueue{margin:0 18px 6px;white-space:nowrap;overflow:hidden}
 #uploadQueue:not([hidden]){display:flex}
 #uploadQueue>span:first-child{min-width:0;overflow:hidden;text-overflow:ellipsis}
