@@ -1348,7 +1348,7 @@ def list_ledger(store, query):
                 miss_count += len(rows)
             continue
         # 待复核：草稿（补全/归属/识别）+ 未确认函；已确认复核的函即使仍有字段提示也不再留在本页
-        if diff in ('MISSING_LETTER','MISSING_ACCOUNT') or (view=='PENDING_REVIEW' and not g.get('draftOnly') and g['reviewStatus']!='PENDING'):
+        if diff=='MISSING_ACCOUNT' or (view=='PENDING_REVIEW' and not g.get('draftOnly') and g['reviewStatus']!='PENDING'):
             continue
         group_match = any(q in value.casefold() for value in (g['bank'],g['filename'],*g.pop('aliasNames',[])))
         hits = []
@@ -1774,6 +1774,33 @@ def deliver(store,operations):
     return postings.deliver(store,operations)
 
 
+def _posting_still_valid(slots_for_account, discrepant_days, day_ymd, bday_ymd, rate):
+    """Verify whether a historical posting (e.g. an earlier maintenance date in an open-ended period)
+    still reconciles as MATCH against an eligible active letter period."""
+    if not slots_for_account or len(day_ymd) != 8 or not day_ymd.isdigit():
+        return False
+    iso_eff = f"{day_ymd[:4]}-{day_ymd[4:6]}-{day_ymd[6:8]}"
+    if iso_eff in discrepant_days:
+        return False
+    if len(bday_ymd) == 8 and bday_ymd.isdigit():
+        iso_bday = f"{bday_ymd[:4]}-{bday_ymd[4:6]}-{bday_ymd[6:8]}"
+    else:
+        iso_bday = iso_eff
+    probe = {
+        'effective_date': iso_eff,
+        'business_day': iso_bday,
+        'annual_rate_pct': str(rate),
+    }
+    checks = list(_compare_transactions(slots_for_account, [probe]))
+    if len(checks) != 1 or checks[0].result != 'MATCH' or not checks[0].slot:
+        return False
+    slot = checks[0].slot
+    manual = slot['manual']
+    if manual and slot['letter']['manual_open_tasks']:
+        return False
+    return bool(manual or slot.get('native_subset') or slot['letter']['posting_eligible'])
+
+
 def revoke_stale_postings(con, workspace, numbers):
     """去掉这些账号上已不再「一致」的成功台账。未复核前不要调用。"""
     wanted = {item.strip() for item in numbers if isinstance(item, str) and item.strip()}
@@ -1782,12 +1809,18 @@ def revoke_stale_postings(con, workspace, numbers):
     letters, accounts, segments, transactions, _ = _read(con, workspace)
     slots = _slots(letters, accounts, segments, wanted, include_review=True)
     matched = set()
+    discrepant_days = defaultdict(set)
     for number in wanted:
         for item in _compare_transactions(slots[number], transactions[number]):
-            if item.result != 'MATCH' or not item.tx:
+            if not item.tx:
                 continue
             account = (item.tx.get('bank_account') or number or '').strip()
-            day = (item.tx.get('effective_date') or '').replace('-', '')
+            iso_day = (item.tx.get('effective_date') or '').strip()
+            if item.result != 'MATCH':
+                if account and iso_day:
+                    discrepant_days[account].add(iso_day)
+                continue
+            day = iso_day.replace('-', '')
             try:
                 rate = Decimal(str(item.tx.get('annual_rate_pct')))
             except (InvalidOperation, TypeError, ValueError):
@@ -1798,6 +1831,7 @@ def revoke_stale_postings(con, workspace, numbers):
     for batch, tid, evidence in con.execute(
             "SELECT batch_id,transaction_id,evidence FROM wb_posting_events WHERE workspace_id=?",
             (workspace,)):
+        base_tid = tid.split(':', 1)[0] if isinstance(tid, str) else tid
         try:
             value = json.loads(evidence)
         except (TypeError, ValueError):
@@ -1806,12 +1840,19 @@ def revoke_stale_postings(con, workspace, numbers):
         if account not in wanted:
             continue
         day = (value.get('effective_date') or '').replace('-', '')
+        bday = (value.get('business_date') or '').replace('-', '')
         try:
             rate = Decimal(str(value.get('rate')))
         except (InvalidOperation, TypeError, ValueError):
             rate = None
-        if not day or rate is None or not rate.is_finite() or (account, day, rate) not in matched:
-            stale.append((batch, tid))
+        if not day or rate is None or not rate.is_finite():
+            stale.append((batch, base_tid))
+            continue
+        if (account, day, rate) in matched:
+            continue
+        if _posting_still_valid(slots[account], discrepant_days[account], day, bday, rate):
+            continue
+        stale.append((batch, base_tid))
     if stale:
         postings.revoke(con, workspace, stale)
 
