@@ -115,7 +115,7 @@ class WorkbenchHttp:
         key=headers.get('idempotency-key','')
         if parts[0] == 'balance':
             return self.balance_request(method, parts[1:], headers, body, query, actor, key)
-        if method=='POST' and (parts in (['sources'],['letters'],['transactions','import']) or (len(parts)==3 and parts[2]=='accounts')):
+        if method=='POST' and (parts in (['sources'],['letters'],['transactions','import']) or (len(parts)==3 and parts[2] in ('accounts','overwrite'))):
             if not 1<=len(key)<=200 or not key.isprintable():
                 raise RequestError(400,'IDEMPOTENCY_REQUIRED','写入操作缺少有效的幂等键')
         if parts==['ledger'] and method=='GET':
@@ -141,7 +141,7 @@ class WorkbenchHttp:
             return response(201,self.store.upload_source(name,data,ext,lambda path,sid: blank(path,sid,self.app.ocr),key=key,actor=actor))
         if len(parts)==3 and parts[0]=='sources' and parts[2]=='overwrite' and method=='POST':
             payload=read_json(headers,body)
-            return response(200,self.store.resolve_overwrite(parts[1],payload.get('accept'),actor=actor))
+            return response(200,self.store.resolve_overwrite(parts[1],payload.get('accept'),actor=actor,key=key))
         if len(parts)==2 and parts[0]=='sources' and method=='DELETE':
             self.store.discard_source(parts[1],version(headers),actor=actor)
             return response(204,b'')
@@ -182,6 +182,8 @@ class WorkbenchHttp:
                     return response(200,self.store.delete_account(ident,parts[3],version(headers),actor=actor))
                 if method=='PUT':
                     return response(200,self.store.edit_account(ident,parts[3],version(headers),read_json(headers,body),actor=actor))
+            if len(parts)==5 and parts[2]=='accounts' and parts[4]=='rates' and method=='PUT':
+                return response(200,self.store.edit_account_rates(ident,parts[3],version(headers),read_json(headers,body),actor=actor))
         if parts==['transactions','import','latest'] and method=='GET':
             return response(200,comparisons.latest_transaction_import(self.store))
         if parts==['transactions','import'] and method=='POST':
@@ -190,7 +192,7 @@ class WorkbenchHttp:
             if len(choice)!=1 or choice[0] not in (None,'1','0'):
                 raise RequestError(422,'INVALID_QUERY','请确认是否重新导入')
             future=query.get('ackFuture',[None])
-            if len(future)!=1 or future[0] not in (None,'1'):
+            if len(future)!=1 or future[0] not in (None,'1','0'):
                 raise RequestError(422,'INVALID_QUERY','请确认未来生效时间')
             replace_matched=None if choice[0] is None else choice[0]=='1'
             return response(200,comparisons.import_transactions(self.store,name,data,key,actor,now=datetime.fromtimestamp(self.app.clock(),timezone.utc),replace_matched=replace_matched,ack_future=future[0]=='1',operations=self.operations))

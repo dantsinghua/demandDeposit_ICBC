@@ -57,7 +57,9 @@ function renderFields() {
       fieldMarkup(s.segmentId+'.effectiveDate','生效日期',s.effectiveDate,'date')+
       fieldMarkup(s.segmentId+'.annualRatePct','年利率（%）',s.annualRatePct,'number')+'</div>').join('');
     html+='<button type="button" id="addSegment">＋ 添加利率段</button><h3>产品户信息 <small>共 '+group.accounts.length+' 户</small></h3>';
-    html+=group.accounts.map((a,i)=>'<fieldset class="batchAccount"><legend>产品户 '+(i+1)+'</legend>'+accountMarkup(a)+
+    html+=group.accounts.map((a,i)=>'<fieldset class="batchAccount"><legend>产品户 '+(i+1)+'</legend>'+
+      (creating(state)?'<div class="segTop accountRemove"><button type="button" data-remove-account="'+esc(a.accountId)+'" '+
+        (group.accounts.length===1?'disabled':'')+'>删除</button></div>':'')+accountMarkup(a)+
       (creating(state)&&state.groups.length>1?'<label>适用组<select data-move-account="'+esc(a.accountId)+'">'+
         state.groups.map((g,index)=>'<option value="'+index+'" '+(index===state.selected?'selected':'')+'>第 '+(index+1)+' 组</option>').join('')+
         '</select></label>':'')+'</fieldset>').join('');
@@ -146,6 +148,12 @@ el('fields').addEventListener('click',e=>{
     state.dirty=true;renderFields();locate('bank');
   }else if(e.target.id==='draft-add-account'){
     const a=freshAccount();group.accounts.push(a);state.dirty=true;renderFields();fieldElement(a.accountId+'.productName')?.focus();
+  }else if(e.target.dataset.removeAccount){
+    const id=e.target.dataset.removeAccount;
+    if(group.accounts.length<2)return;
+    group.accounts=group.accounts.filter(a=>a.accountId!==id);
+    group.anchors=group.anchors.filter(a=>!a.fieldKey.startsWith(id+'.'));
+    state.dirty=true;renderFields();locate('bank');
   }else if(e.target.id==='draft-add-group'){
     state.groups.push({bank:group.bank,accounts:[],segments:[freshSegment()],anchors:[]});
     state.selected=state.groups.length-1;state.dirty=true;renderFields();locate('bank');
@@ -650,8 +658,21 @@ async function saveEditor(action) {
     }else if(editingAccount(state.mode)){
       const add=state.mode==='addAccount';
       const values=hydrateGroup(state,group,'SAVE');
-      if(!add && !state.draftRow && segmentStamp(group)!==state.segmentStamp){
+      const ratesChanged=!add && !state.draftRow && segmentStamp(group)!==state.segmentStamp;
+      if(ratesChanged && group.accounts.length===1){
         result=await workbench.request(letterPath(group.letterId),{method:'PUT',version:group.version,json:values});
+      }else if(ratesChanged){
+        const startDates=JSON.parse(state.segmentStamp).map(s=>s.segmentId+'\0'+s.effectiveDate).join('\n');
+        if(values.segments.map(s=>s.segmentId+'\0'+(s.effectiveDate||'')).join('\n')!==startDates){
+          throw new Error('该利率函还有其他账号，生效日期请整份利率函修改');
+        }
+        const selected=values.accounts.find(a=>a.accountId===state.accountId);
+        const {accountId,...fields}=selected;
+        fields.anchors=values.anchors.filter(a=>a.fieldKey.startsWith(accountId+'.'));
+        const accountPath=letterPath(group.letterId)+'/accounts/'+encodeId(accountId);
+        const saved=await workbench.request(accountPath,{method:'PUT',version:group.version,json:fields});
+        result=await workbench.request(accountPath+'/rates',{method:'PUT',version:saved.version,
+          json:{segments:values.segments.map(s=>({segmentId:s.segmentId,effectiveDate:s.effectiveDate,annualRatePct:s.annualRatePct}))}});
       }else{
       const selected=values.accounts.find(a=>a.accountId===state.accountId);
       const {accountId,...fields}=selected;
@@ -669,11 +690,28 @@ async function saveEditor(action) {
     state.committed=true;
     workbench.notifyReconciliation();
     if(!isCurrent(state))return;
-    const manual=(result?.groups||[result]).some(g=>g?.comparisonBasis==='MANUAL_SAVE');
     state.saving=false;el('modal').close();
-    toast(state.draftRow&&!result?.letterId?'已保存产品户':action==='KEEP'?'已保留原件，待确认条款归属':(manual?'已保存，已按人工维护值重新核对':'已保存并更新核对结果'));
-    if(creating(state))await uploadedLetterCreated(result?.letterId||result?.groups?.[0]?.letterId||'source:'+state.sourceId);
-    else await refresh();
+    const results=(result?.groups||[result]).filter(Boolean);
+    const pending=action!=='CONFIRM_REVIEW' && action!=='KEEP' && results.some(g=>g.reviewStatus==='PENDING');
+    if(creating(state)){
+      toast(action==='KEEP'?'已保留原件，待确认条款归属':'已保存并更新核对结果');
+      await uploadedLetterCreated(result?.letterId||result?.groups?.[0]?.letterId||'source:'+state.sourceId);
+    }else if(action==='CONFIRM_REVIEW'){
+      toast(result&&result.removed
+        ? '已确认复核，该利率函已删除。成功台账和季末余额核对里不再一致的旧记录已去掉'
+        : '已确认复核，总览与核对结果已按新规则更新');
+      await refresh();
+    }else if(pending){
+      await refresh();
+      guidePendingReview(state.mode==='addAccount'
+        ? '已添加产品户，总览仍保持原内容。请到「待复核利率函」确认复核后再生效'
+        : state.mode==='account'
+          ? '已修改产品户，总览仍保持原内容。请到「待复核利率函」确认复核后再生效'
+          : '已保存文件设置，总览仍保持原内容。请到「待复核利率函」确认复核后再生效');
+    }else{
+      toast(state.draftRow&&!result?.letterId?'已保存产品户':'已保存并更新核对结果');
+      await refresh();
+    }
   }catch(e){
     if(isCurrent(state)){
       state.saving=false;controls(state);pendingPoll(state);
@@ -682,6 +720,6 @@ async function saveEditor(action) {
   }
 }
 el('editor').addEventListener('submit',e=>{e.preventDefault();saveEditor(e.submitter===el('verify')?'CONFIRM_REVIEW':'SAVE');});
-el('modal').addEventListener('cancel',e=>{if(editor?.saving)e.preventDefault();});
+el('modal').addEventListener('cancel', event => { event.preventDefault(); });
 el('modal').querySelectorAll('.close').forEach(b=>b.addEventListener('click',()=>{if(!editor?.saving)el('modal').close();}));
 el('modal').addEventListener('close',()=>{if(!el('modal').open){releaseEditor(editor);editor=null;el('viewer').replaceChildren();}});

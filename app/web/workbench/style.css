@@ -61,15 +61,17 @@ main:has(.ledger){flex:1 1 0;min-height:0;width:100%;display:grid;grid-template-
 @media(prefers-reduced-motion:reduce){.branch .symbol svg{transition:none}}
 #fields .batchAccount{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 12px;min-width:0;margin:0;padding:10px 12px 14px;border:1px solid #e8dfe3;border-radius:9px}
 .batchAccount legend{padding:0 5px;color:#754858;font-size:14px;font-weight:600}
+.batchAccount .accountRemove{justify-content:flex-end}
 .batchAccount label{min-width:0}
 @media(max-width:480px){#fields .batchAccount{grid-template-columns:1fr}}
 #viewer .docPage mark.sel{background:#ffd88c;color:#371322;outline:2px solid #b32142;outline-offset:2px;border-radius:2px;box-shadow:0 0 0 5px #bb29421c;box-decoration-break:clone}
 #viewer .docPage .box.sel{background:#ffc55944;outline:3px solid #af193c;box-shadow:0 0 0 4px #fff9;border-radius:2px}
 #modal.fit{height:auto}
-#modal.fit #editor{height:auto}
-#modal.fit .split{flex:none;overflow:visible}
+#modal.fit #editor{height:auto;max-height:93dvh}
+#modal.fit .split{flex:1 1 auto;min-height:0;overflow:hidden}
 #modal.fit #viewer{flex:none;height:auto;max-height:46vh;min-height:160px}
-#modal.fit .formSide{overflow:visible}
+#modal.fit .formSide{overflow-y:auto}
+@media(min-width:801px){#modal.fit .split{grid-template-rows:minmax(0,1fr)}}
 
 .ledger .missingHead td{background:linear-gradient(100deg,#f7e8eb,#fdfafa);box-shadow:inset 3px 0 #a74254}.missingHead .branch strong{color:#91384b}.missingRecord td{color:#938a8c}.missingRecord .orphanBadge,.ledger .status.orphanBadge{background:#f6e5e9;color:#91384b;white-space:nowrap}
 
@@ -125,3 +127,13 @@ main:has(.ledger){flex:1 1 0;min-height:0;width:100%;display:grid;grid-template-
 #uploadQueue:not([hidden]){display:flex}
 #uploadQueue>span:first-child{min-width:0;overflow:hidden;text-overflow:ellipsis}
 #uploadQueue>span:last-child{flex:none;white-space:pre}
+
+.branchHead{display:flex;align-items:center;gap:10px;flex-wrap:wrap;min-width:0}
+.letterFilesBtn{padding:4px 10px;font-size:13px;color:#90223b;background:#fff8f9;border-color:#e5d8dc}
+#letterFiles{padding:0;width:min(720px,94vw);max-height:88dvh}
+#letterFiles[open]{display:flex;flex-direction:column}
+#letterFiles .modalHead,#letterFiles .modalFoot{flex:none}
+.letterFilesBody{padding:12px 18px 18px;overflow:auto;min-height:120px;flex:1 1 auto}
+.letterFileRow{border:1px solid #ebe3e6;border-radius:10px;margin-bottom:10px;background:#fff}
+.letterFileRow .fileHead{display:flex;align-items:center;gap:10px;padding:12px 14px;flex-wrap:wrap}
+.letterFileRow .rowops{margin-left:auto}

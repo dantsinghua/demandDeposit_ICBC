@@ -18,6 +18,11 @@ def initialize(con):
         delivered INTEGER NOT NULL DEFAULT 0 CHECK(delivered IN (0,1)),
         UNIQUE(workspace_id,batch_id,transaction_id))""")
     con.execute('CREATE INDEX IF NOT EXISTS wb_pending_postings ON wb_posting_events(workspace_id,delivered,seq)')
+    con.execute("""CREATE TABLE IF NOT EXISTS wb_posting_revocations(
+        seq INTEGER PRIMARY KEY AUTOINCREMENT, workspace_id TEXT NOT NULL, batch_id TEXT NOT NULL,
+        transaction_id TEXT NOT NULL, stamp TEXT NOT NULL,
+        delivered INTEGER NOT NULL DEFAULT 0 CHECK(delivered IN (0,1)),
+        UNIQUE(workspace_id,batch_id,transaction_id))""")
 
 
 def freeze(con, workspace, slot, tx, actor, reason):
@@ -134,36 +139,53 @@ def _through(store, operations, ceiling):
                             ((store.workspace,event['seq']) for event in events))
 
 
-def revoke(con, workspace, operations, rows):
-    """Drop success-ledger rows for transactions that are no longer consistent."""
-    pending = []
+_ROW_ID = frozenset('0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-')
+
+
+def revoke(con, workspace, rows):
+    """Withdraw success-ledger rows in the caller's transaction; delivery removes the delivered copies."""
+    stamp = datetime.now(timezone.utc).isoformat()
     for batch, tid in rows:
         if not isinstance(batch, str) or not isinstance(tid, str) or not batch or not tid or len(batch) > 80 or len(tid) > 80:
             continue
-        if any(c not in '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-' for c in batch + tid):
+        if not set(batch + tid) <= _ROW_ID:
             continue
-        like = tid.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_') + ':%'
         con.execute("""DELETE FROM wb_posting_events WHERE workspace_id=? AND batch_id=?
-                       AND (transaction_id=? OR transaction_id LIKE ? ESCAPE '\\')""",
-                    (workspace, batch, tid, like))
-        pending.append((batch, tid, like))
-    if not operations or not pending:
-        return
-    with operations.connection(True) as ops:
-        for batch, tid, like in pending:
-            ops.execute("""DELETE FROM postings WHERE source='workbench' AND batch=?
-                           AND (row_key=? OR row_key LIKE ? ESCAPE '\\')""", (batch, tid, like))
+                       AND (transaction_id=? OR transaction_id LIKE ?)""", (workspace, batch, tid, tid + ':%'))
+        con.execute("""INSERT INTO wb_posting_revocations(workspace_id,batch_id,transaction_id,stamp) VALUES (?,?,?,?)
+                       ON CONFLICT(workspace_id,batch_id,transaction_id) DO UPDATE SET delivered=0,stamp=excluded.stamp""",
+                    (workspace, batch, tid, stamp))
+
+
+def _withdraw(store, operations):
+    while True:
+        with store.connection() as con:
+            pending = list(con.execute("""SELECT seq,batch_id,transaction_id FROM wb_posting_revocations
+                WHERE workspace_id=? AND delivered=0 ORDER BY seq LIMIT 256""", (store.workspace,)))
+        if not pending:
+            return
+        with operations.connection(True) as ops:
+            for row in pending:
+                batch, tid = row['batch_id'], row['transaction_id']
+                ops.execute("""DELETE FROM postings WHERE source='workbench' AND batch=?
+                               AND (row_key=? OR row_key LIKE ?)""", (batch, tid, tid + ':%'))
+                receipt = 'workbench:' + batch + ':' + tid
+                ops.execute("DELETE FROM objects WHERE kind='receipt' AND (id=? OR id LIKE ?)", (receipt, receipt + ':%'))
+        with store.connection(write=True) as con:
+            con.executemany('UPDATE wb_posting_revocations SET delivered=1 WHERE workspace_id=? AND seq=?',
+                            ((store.workspace, row['seq']) for row in pending))
 
 
 def deliver(store,operations):
     with store.connection() as con:
         ceiling = con.execute('SELECT coalesce(max(seq),0) FROM wb_posting_events WHERE workspace_id=? AND delivered=0',
                               (store.workspace,)).fetchone()[0]
-    if ceiling:
-        try:
+    try:
+        _withdraw(store,operations)
+        if ceiling:
             _through(store,operations,ceiling)
-        except (sqlite3.Error,ValueError,RuntimeError) as exc:
-            raise WorkbenchError(503,'POSTING_PENDING','成功台账正在同步，请稍后重试') from exc
+    except (sqlite3.Error,ValueError,RuntimeError) as exc:
+        raise WorkbenchError(503,'POSTING_PENDING','成功台账正在同步，请稍后重试') from exc
 
 
 def _ledger_rate(value):

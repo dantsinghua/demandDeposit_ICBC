@@ -282,7 +282,7 @@ function closeDialog(dialog) {
   if(dialog.getAttribute('aria-busy')!=='true')dialog.close();
 }
 for(const dialog of [by('uploadDialog'),by('editDialog')]){
-  dialog.addEventListener('cancel',e=>{if(dialog.getAttribute('aria-busy')==='true')e.preventDefault();});
+  dialog.addEventListener('cancel', event => { event.preventDefault(); });
   for(const button of dialog.querySelectorAll('[data-close]'))button.addEventListener('click',()=>closeDialog(dialog));
 }
 function nextIntent() { return crypto.randomUUID(); }
