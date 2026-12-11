@@ -121,7 +121,8 @@ function placeReasonTip(note) {
   tip.style.left = Math.max(8, left) + 'px';
   tip.style.top = Math.max(8, top) + 'px';
 }
-function accountRows(group, item) {
+function accountRows(group, item) { return accountRowList(group, item).join(''); }
+function accountRowList(group, item) {
   const account = item.account;
   const rows = group.draftOnly && !item.rows.length ?
     [{sequence:null,differentFields:[],result:'REVIEW_REQUIRED'}] : item.rows;
@@ -143,7 +144,7 @@ function accountRows(group, item) {
       esc(fmt(shown.annualRatePct)) + '</td><td class="resultCell"><span' + (gap ? '' : ' title="' + esc(detail || reason) + '"') + ' class="status ' +
       badge + '">' + status + '</span>' + (gap ? gap + reasonNote(discrepancyReasons(row, true)) : reasonNote(detail)) + '</td><td class="rowops">' +
       (account.accountId && (!group.draftOnly || group.draftGroupId) ? actionButton('account','修改',group,account.accountId) + actionButton('delAccount','删除',group,account.accountId) : '—') + '</td></tr>';
-  }).join('');
+  });
 }
 function draftRowStatus(group,account,row) {
   if(group.analysisPending)return '识别中';
@@ -494,17 +495,28 @@ function letterLines(groups) {
   });
   return lines;
 }
-function renderTradeGroup(group) {
+function renderTradeGroup(group) { return tradeRowList(group).join(''); }
+// 交易表核对结果按明细行分页：每个元素是一条独立的 <tr>（产品单元格 rowspan=1），可安全跨页切分。
+function tradeRowList(group) {
   if (group.kind === 'MISSING_LETTER') {
     return (group.rows || []).map(row => {
       const value = row.transactionValue || {};
       return '<tr class="missingRecord">' + productCell(row, 1, '--') +
         '<td>' + esc(value.effectiveDate || '--') + '</td><td class="rateNum">' + esc(fmt(value.annualRatePct) || '--') +
         '</td><td class="resultCell"><span class="status orphanBadge">缺失利率函</span>' + reasonNote(discrepancyReasons(row)) + '</td><td>--</td></tr>';
-    }).join('');
+    });
   }
-  return [group].concat(group.fileMembers || []).map(member =>
-    (member.accounts || []).map(item => accountRows(member, item)).join('')).join('');
+  return [group].concat(group.fileMembers || []).flatMap(member =>
+    (member.accounts || []).flatMap(item => accountRowList(member, item)));
+}
+// 分页条：‹ 上一页 · 页码 · 下一页 ›，首末页时箭头置灰。
+function pagerHtml(pages) {
+  const nums = Array.from({length:pages},(_,i)=>'<button class="'+(pageNumber===i+1?'active':'')+'" data-page="'+(i+1)+'">'+(i+1)+'</button>').join('');
+  return '<button class="pagerArrow" data-page="prev" aria-label="上一页" title="上一页"'+(pageNumber<=1?' disabled':'')+'>‹</button>' + nums +
+    '<button class="pagerArrow" data-page="next" aria-label="下一页" title="下一页"'+(pageNumber>=pages?' disabled':'')+'>›</button>';
+}
+function tradeRowCount(groups) {
+  return (groups || []).reduce((n, group) => n + tradeRowList(group).length, 0);
 }
 function draw() {
   if (!ledger) return;
@@ -535,7 +547,7 @@ function draw() {
     el('rows').innerHTML = slice.map(board => renderBranch(board, forced)).join('') ||
       '<tr><td colspan="5" class="empty">没有符合条件的记录</td></tr>';
     el('range').textContent = '共 ' + boards.length + ' 个支行';
-    el('pager').innerHTML = Array.from({length:pages},(_,i)=>'<button class="'+(pageNumber===i+1?'active':'')+'" data-page="'+(i+1)+'">'+(i+1)+'</button>').join('');
+    el('pager').innerHTML = pagerHtml(pages);
     return;
   }
   table.querySelector('colgroup').innerHTML = '<col class="productCol"><col><col><col class="resultCol"><col class="opsCol">';
@@ -543,19 +555,20 @@ function draw() {
     ? '<tr><th>支行 / 文件</th><th>生效时间</th><th>年利率</th><th>状态</th><th>操作</th></tr>'
     : '<tr><th>支行 / 产品账户</th><th>生效时间</th><th>年利率</th><th class="resultCell">核对结果</th><th>操作</th></tr>';
   const groups = review ? (ledger.reviewGroups || []) : (ledger.groups || []);
+  const tradeRows = review ? null : groups.flatMap(tradeRowList);
   const size = Number(el('size').value) || 10;
-  const pages = Math.max(1, Math.ceil(groups.length / size));
+  const pages = Math.max(1, Math.ceil((review ? groups.length : tradeRows.length) / size));
   if (pageNumber > pages) pageNumber = pages;
   const forced = Boolean(el('search').value.trim());
-  const slice = groups.slice((pageNumber - 1) * size, pageNumber * size);
+  const from = (pageNumber - 1) * size, to = pageNumber * size;
   el('rows').innerHTML = (review
-    ? slice.map(group => renderReviewGroup(group, forced))
-    : slice.map(group => renderTradeGroup(group))).join('') ||
+    ? groups.slice(from, to).map(group => renderReviewGroup(group, forced))
+    : tradeRows.slice(from, to)).join('') ||
     '<tr><td colspan="5" class="empty">没有符合条件的记录</td></tr>';
   el('range').textContent = review
     ? '共 ' + groups.length + ' 份待复核利率函'
     : '共 ' + ((ledger.filteredSegmentCount || 0) + (ledger.filteredMissingLetterCount || 0)) + ' 条核对明细';
-  el('pager').innerHTML = Array.from({length:pages},(_,i)=>'<button class="'+(pageNumber===i+1?'active':'')+'" data-page="'+(i+1)+'">'+(i+1)+'</button>').join('');
+  el('pager').innerHTML = pagerHtml(pages);
 }
 async function loadGroups(base, seq) {
   const groups = [];
@@ -596,7 +609,7 @@ async function refresh(page=pageNumber) {
     const size = Number(el('size').value) || 10;
     const total = pageTab === 'letters' ? ledger.letterBoards.length
       : pageTab === 'review' ? ledger.reviewGroups.length
-      : ledger.groups.length;
+      : tradeRowCount(ledger.groups);
     pageNumber = Math.min(page, Math.max(1, Math.ceil(total / size) || 1));
     firstLoad = false;
     draw();
@@ -620,7 +633,13 @@ el('tabs').addEventListener('click', e=>{
   pageNumber = 1;
   draw();
 });
-el('pager').addEventListener('click',e=>{const b=e.target.closest('[data-page]'); if(b){pageNumber=Number(b.dataset.page);draw();}});
+el('pager').addEventListener('click',e=>{
+  const b=e.target.closest('[data-page]'); if(!b||b.disabled)return;
+  const pages=el('pager').querySelectorAll('[data-page]:not(.pagerArrow)').length||1;
+  const v=b.dataset.page;
+  pageNumber=v==='prev'?Math.max(1,pageNumber-1):v==='next'?Math.min(pages,pageNumber+1):Number(v);
+  draw();
+});
 el('search').addEventListener('input',()=>refresh(1));
 el('size').addEventListener('change',()=>{pageNumber=1;draw();});
 el('type').addEventListener('change',()=>{refresh(1);});

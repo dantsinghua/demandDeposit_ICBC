@@ -2139,7 +2139,8 @@ class WorkbenchStore:
             if same and {a["fieldKey"]:a for a in old["anchors"]}==anchor_map:
                 status=prior
             elif self._policy(con, sid)=="NATIVE_TEXT":
-                status="NOT_REQUIRED"
+                # NOT_REQUIRED 只由 _decorate_policy 按文字层策略派生；库内仅允许 PENDING/VERIFIED。
+                status=prior
             elif prior=="VERIFIED":
                 # 已确认过的函，改利率、改户不再退回上传时的待复核
                 status="VERIFIED"
@@ -2906,7 +2907,10 @@ class WorkbenchStore:
         if opening:
             con.execute("INSERT OR REPLACE INTO wb_account_evidence VALUES (?,?,?)", (self.workspace, new_id, opening))
         if before.get("reviewStatus") == "VERIFIED" or self._policy(con, before["sourceId"]) == "NATIVE_TEXT":
-            live = "NOT_REQUIRED" if self._policy(con, before["sourceId"]) == "NATIVE_TEXT" else "VERIFIED"
+            # NOT_REQUIRED 为展示派生值，不写库；文字层原件沿用原函存储状态。
+            stored = con.execute("SELECT review_status FROM letters WHERE workspace_id=? AND letter_id=?",
+                                 (self.workspace, before["letterId"])).fetchone()
+            live = "VERIFIED" if before.get("reviewStatus") == "VERIFIED" or (stored and stored[0] == "VERIFIED") else "PENDING"
             con.execute("UPDATE letters SET review_status=? WHERE workspace_id=? AND letter_id=?",
                         (live, self.workspace, after["letterId"]))
             after = self._letter(con, after["letterId"], local_values=True)
