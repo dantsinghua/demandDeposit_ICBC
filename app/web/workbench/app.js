@@ -4,7 +4,10 @@ const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt
 const encodeId = id => encodeURIComponent(id);
 const opened = new Set();
 const views = ['ALL', 'DIFFERENCES', 'PENDING_REVIEW'];
-const differences = ['ALL','MATCH','MISMATCH','MISSING_LETTER'];
+const differences = ['ALL','MATCH','MISSING_LETTER'];
+function chinaToday() {
+  return new Intl.DateTimeFormat('sv-SE', {timeZone: 'Asia/Shanghai'}).format(new Date());
+}
 const labels = ['全部记录','仅看差异','待复核利率函'];
 const tabKey = 'workbench.pageTab';
 function readPageTab() {
@@ -22,10 +25,21 @@ let pageNumber = 1, currentView = 0, pageTab = readPageTab(), ledger, listVersio
 let toastTimer, removal, pendingRefresh;
 
 function toast(message) {
-  el('toast').textContent = message;
-  el('toast').style.display = 'block';
+  const node = el('toast');
+  node.textContent = message;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el('toast').style.display = 'none', 3500);
+  if (typeof node.showPopover === 'function') {
+    try { node.hidePopover(); } catch (error) {}
+    node.showPopover();
+  } else {
+    node.style.display = 'block';
+  }
+  toastTimer = setTimeout(() => {
+    if (typeof node.hidePopover === 'function') {
+      try { node.hidePopover(); } catch (error) {}
+    }
+    node.style.display = 'none';
+  }, 3500);
 }
 
 function fmt(value) {
@@ -217,9 +231,20 @@ function letterReady(group) {
 }
 function collectBranchLetters(groups) {
   const map = new Map();
+  const add = (branch, group) => {
+    if (!map.has(branch)) map.set(branch, []);
+    const list = map.get(branch);
+    if (!list.some(item => groupKey(item) === groupKey(group))) list.push(group);
+  };
   const visit = group => {
-    // 待复核函也留在「查看利率函」，避免只剩其它已复核函、状态看起来像已生效
-    if (!group || group.draftOnly || group.kind === 'MISSING_LETTER' || !group.letterId) return;
+    // 待复核、待补全都留在总览的「查看利率函」里办理，不再单开页签
+    if (!group || group.kind === 'MISSING_LETTER') return;
+    if (group.draftOnly) {
+      const placeholder = group.bank === '待确定归属' || group.bank === '识别中' || group.bank === '待补全';
+      add((!group.bank || placeholder) ? '未标明支行' : group.bank, group);
+      return;
+    }
+    if (!group.letterId) return;
     if (!letterReady(group) && group.reviewStatus !== 'PENDING') return;
     const face = (overviewFace(group) || {}).face || group;
     const branches = new Set();
@@ -229,11 +254,7 @@ function collectBranchLetters(groups) {
       const opening = account.openingBank;
       if (opening) branches.add(opening);
     });
-    branches.forEach(branch => {
-      if (!map.has(branch)) map.set(branch, []);
-      const list = map.get(branch);
-      if (!list.some(item => item.letterId === group.letterId)) list.push(group);
-    });
+    branches.forEach(branch => add(branch, group));
   };
   (groups || []).forEach(group => {
     visit(group);
@@ -396,9 +417,10 @@ function openBranchLetters(branch) {
       const ops = document.createElement('span');
       ops.className = 'rowops';
       const key = esc(groupKey(group));
+      const fileLabel = group.draftOnly ? (group.pendingAssignment ? '确认归属' : '补全') : '文件设置';
       ops.innerHTML =
-        '<button type="button" data-act="file" data-f="' + key + '">文件设置</button>' +
-        '<button type="button" data-act="addAccount" data-f="' + key + '">＋ 产品户</button>' +
+        '<button type="button" data-act="file" data-f="' + key + '">' + fileLabel + '</button>' +
+        (group.draftOnly ? '' : '<button type="button" data-act="addAccount" data-f="' + key + '">＋ 产品户</button>') +
         '<button type="button" data-act="delFile" data-f="' + key + '">' +
         '删函</button>';
       head.append(name, status, meta, ops);
@@ -420,7 +442,24 @@ function overviewFace(group) {
   return null;
 }
 function guidePendingReview(message) {
-  toast(message || '已进入待复核。总览仍保持原内容，请在「待复核利率函」确认复核后再生效');
+  toast(message || '已进入待复核。总览仍保持原内容，请在「利率函总览」打开该函，确认复核后再生效');
+}
+function absorbReviewGroups(letterGroups, reviewGroups) {
+  const seen = new Set();
+  const mark = group => {
+    seen.add(groupKey(group));
+    (group.fileMembers || []).forEach(item => seen.add(groupKey(item)));
+  };
+  (letterGroups || []).forEach(mark);
+  const extra = [];
+  (reviewGroups || []).forEach(group => {
+    if (seen.has(groupKey(group))) return;
+    const members = (group.fileMembers || []).filter(item => !seen.has(groupKey(item)));
+    seen.add(groupKey(group));
+    members.forEach(item => seen.add(groupKey(item)));
+    extra.push(members.length === (group.fileMembers || []).length ? group : Object.assign({}, group, {fileMembers: members}));
+  });
+  return (letterGroups || []).concat(extra);
 }
 function letterLines(groups) {
   const lines = [];
@@ -477,6 +516,7 @@ function draw() {
   const review = pageTab === 'review';
   reasonTip.hidden = true;
   el('type').hidden = letters || review;
+  el('tradeDayLabel').hidden = letters || review;
   el('tabs').innerHTML =
     '<button data-tab="letters" class="' + (letters ? 'active' : '') + '">利率函总览</button>' +
     '<button data-tab="trade" class="' + (!letters && !review ? 'active' : '') + '">交易表核对结果</button>' +
@@ -487,7 +527,7 @@ function draw() {
     const boards = ledger.letterBoards || [];
     table.querySelector('colgroup').innerHTML = '<col><col><col><col><col class="opsCol">';
     table.querySelector('thead').innerHTML = '<tr><th>支行 / 产品</th><th>账号</th><th>时间段</th><th>利率</th><th>操作</th></tr>';
-    const size = Number(el('size').value) || 6;
+    const size = Number(el('size').value) || 10;
     const pages = Math.max(1, Math.ceil(boards.length / size));
     if (pageNumber > pages) pageNumber = pages;
     const forced = Boolean(el('search').value.trim());
@@ -503,7 +543,7 @@ function draw() {
     ? '<tr><th>支行 / 文件</th><th>生效时间</th><th>年利率</th><th>状态</th><th>操作</th></tr>'
     : '<tr><th>支行 / 产品账户</th><th>生效时间</th><th>年利率</th><th class="resultCell">核对结果</th><th>操作</th></tr>';
   const groups = review ? (ledger.reviewGroups || []) : (ledger.groups || []);
-  const size = Number(el('size').value) || 6;
+  const size = Number(el('size').value) || 10;
   const pages = Math.max(1, Math.ceil(groups.length / size));
   if (pageNumber > pages) pageNumber = pages;
   const forced = Boolean(el('search').value.trim());
@@ -533,13 +573,14 @@ async function refresh(page=pageNumber) {
   clearTimeout(pendingRefresh);
   const seq = ++listVersion;
   pageNumber = page;
+  if (!el('tradeDay').value) el('tradeDay').value = chinaToday();
   const base = {groupByFile:'1', view:'ALL', difference:differences[el('type').selectedIndex],
     q:el('search').value.trim(), pageSize:'24'};
   if(currentUpload && currentUpload.items.length>1 && currentUpload.items.some(item=>item.state==='WAITING' || item.state==='UPLOADING' || inQueue(item))) {
     base.hidePendingDrafts='1';
   }
   try {
-    const trade = await loadGroups(base, seq);
+    const trade = await loadGroups(Object.assign({}, base, {day: el('tradeDay').value}), seq);
     if (!trade) return;
     const letters = await loadGroups(Object.assign({}, base, {view:'OVERVIEW', difference:'ALL'}), seq);
     if (!letters) return;
@@ -548,11 +589,11 @@ async function refresh(page=pageNumber) {
     const groups = trade.groups;
     ledger = trade.response;
     ledger.groups = groups;
-    ledger.letterGroups = letters.groups;
-    ledger.branchLetters = collectBranchLetters(letters.groups);
+    ledger.letterGroups = absorbReviewGroups(letters.groups, pending.groups);
+    ledger.branchLetters = collectBranchLetters(ledger.letterGroups);
     ledger.letterBoards = attachBranchLetters(branchBoards(letterLines(letters.groups)), ledger.branchLetters);
     ledger.reviewGroups = pending.groups;
-    const size = Number(el('size').value) || 6;
+    const size = Number(el('size').value) || 10;
     const total = pageTab === 'letters' ? ledger.letterBoards.length
       : pageTab === 'review' ? ledger.reviewGroups.length
       : ledger.groups.length;
@@ -582,7 +623,8 @@ el('tabs').addEventListener('click', e=>{
 el('pager').addEventListener('click',e=>{const b=e.target.closest('[data-page]'); if(b){pageNumber=Number(b.dataset.page);draw();}});
 el('search').addEventListener('input',()=>refresh(1));
 el('size').addEventListener('change',()=>{pageNumber=1;draw();});
-el('type').addEventListener('change',()=>{if(el('type').selectedIndex===4)currentView=0;refresh(1);});
+el('type').addEventListener('change',()=>{refresh(1);});
+el('tradeDay').addEventListener('change',()=>{refresh(1);});
 const reasonTip = document.createElement('div');
 reasonTip.id = 'reasonTip';
 reasonTip.hidden = true;
@@ -657,7 +699,7 @@ el('rateEdit').addEventListener('close', async () => {
       json: {bank: letter.bank, accounts: accounts, segments: segments, anchors: letter.anchors || [], action: 'SAVE'}
     });
     await refresh();
-    guidePendingReview('利率已保存，总览仍保持原内容。请到「待复核利率函」确认复核后再生效');
+    toast('利率已更新');
   } catch (error) {
     toast(error.message);
   }
@@ -684,16 +726,16 @@ async function handleLetterAction(act, id, accountId) {
     } else {
       path = '/letters/' + encodeId(group.letterId || id) + (act === 'delAccount' ? '/accounts/' + encodeId(accountId) : '');
     }
-    const cancelDelete = act === 'delFile' && !!group.pendingDelete;
-    removal = {path: path, version: version, closeLetterFiles: el('letterFiles').open, needsReview: needsFileReview(group), cancelDelete: cancelDelete};
+    const letterName = group.filename || group.bank || '这封利率函';
+    removal = {path: path, version: version, closeLetterFiles: el('letterFiles').open, needsReview: needsFileReview(group),
+      uploadReview: group.reviewStatus==='PENDING'};
     el('confirm').returnValue = '';
-    el('detail').textContent = cancelDelete
-      ? '删除「' + (group.filename || group.bank) + '」？利率函保留。'
-      : (acc
+    el('confirmTitle').textContent = '确认删除';
+    el('detail').textContent = acc
       ? '删除产品户「' + acc.productName + '」及其交易匹配记录？同文件其他产品户保留。'
       : (group.draftOnly
         ? '删除上传的原件「' + group.filename + '」？'
-        : '删除「' + (group.filename || group.bank) + '」的利率函及其 ' + group.accountCount + ' 个产品户的全部核对记录？'));
+        : '删除「' + letterName + '」的利率函及其 ' + group.accountCount + ' 个产品户的全部核对记录？');
     if (group.draftOnly && act === 'delFile' && group.uploadCount > 1) {
       el('detail').textContent += '本次只撤回所选上传，其他同原件回执保留。';
     }
@@ -739,12 +781,9 @@ el('confirm').addEventListener('close',async()=>{
   try{
     await workbench.request(item.path,{method:'DELETE',version:item.version});
     workbench.notifyReconciliation();
-    const pendingAccount = /\/letters\/[^/]+\/accounts\//.test(item.path);
-    const pendingLetter = !pendingAccount && item.path.indexOf('/letters/') === 0 && item.needsReview;
+    const pendingAccount = /\/letters\/[^/]+\/accounts\//.test(item.path) && item.needsReview && item.uploadReview;
     await refresh();
-    if (item.cancelDelete) toast('利率函还在');
-    else if (pendingAccount) guidePendingReview('已删除产品户，总览仍保持原内容。请到「待复核利率函」确认复核后再生效');
-    else if (pendingLetter) guidePendingReview('已提交删除利率函，总览仍保持原内容。请到「待复核利率函」确认复核后再生效');
+    if (pendingAccount) guidePendingReview('已删除产品户，总览仍保持原内容。请在「利率函总览」打开该函，确认复核后再生效');
     else toast('已删除');
   }catch(e){toast(e.message); await refresh();}
 });
@@ -789,39 +828,131 @@ function showMoreDifferences() {
   el('moreRetained').hidden=remaining<=0;
   el('moreRetained').textContent='继续显示 '+Math.min(retainedChunk,remaining)+' 条（剩余 '+remaining+' 条）';
 }
+function importStatusLine(result) {
+  const parts = ['读取 ' + result.importedRows + ' 行', '采用 ' + result.appliedRows + ' 行'];
+  if (result.retainedRows) parts.push('保留原值 ' + result.retainedRows + ' 行');
+  const failed = result.failedRows || (result.failures ? result.failures.length : 0);
+  if (failed) parts.push('未进当天 ' + failed + ' 条');
+  return parts.join('，');
+}
 function importSummary(result) {
   const missing = result.missingAccountRows;
   const unlocated = (result.unmatchedRows || 0) - (missing || 0);
+  const failed = result.failedRows || (result.failures ? result.failures.length : 0);
   return '读取 '+result.importedRows+' 行，已采用 '+result.appliedRows+' 行，保留原值 '+result.retainedRows+' 行'+
+    (failed?'，未进入当天结果 '+failed+' 条':'')+
     (result.keptMatchedRows?'，未重新导入已一致 '+result.keptMatchedRows+' 行':'')+
     (result.reviewRequiredRows?'，待核对 '+result.reviewRequiredRows+' 行':'')+
     (missing?'，未匹配交易 '+missing+' 行':'')+
     (unlocated?'，'+(missing==null?'待核交易':'见账户核对明细')+' '+unlocated+' 行':'');
 }
 
+function showImportFailures(failures) {
+  const body = el('importFailBody');
+  body.textContent = '';
+  const lead = document.createElement('p');
+  lead.textContent = '这些内容没有进入当天的核对结果。一致和缺失利率函已按当天保存。';
+  body.appendChild(lead);
+  const scroll = document.createElement('div');
+  scroll.className = 'failScroll';
+  const table = document.createElement('table');
+  const head = document.createElement('thead');
+  const headRow = document.createElement('tr');
+  ['关联方类型', '账号', '利率', '生效时间', '原因'].forEach(name => {
+    const cell = document.createElement('th');
+    cell.scope = 'col';
+    cell.textContent = name;
+    headRow.appendChild(cell);
+  });
+  head.appendChild(headRow);
+  const rows = document.createElement('tbody');
+  failures.forEach(item => {
+    const row = document.createElement('tr');
+    const values = item.reason
+      ? [item.relatedPartyType || '', item.account || '', item.transactionRate || '—', item.effectiveDate || '—', item.note || '']
+      : ['', '', '', '', item.message || ''];
+    values.forEach(value => {
+      const cell = document.createElement('td');
+      cell.textContent = value;
+      row.appendChild(cell);
+    });
+    rows.appendChild(row);
+  });
+  table.append(head, rows);
+  scroll.appendChild(table);
+  body.appendChild(scroll);
+  const dialog = el('importFail');
+  dialog.returnValue = '';
+  dialog.showModal();
+  return new Promise(resolve => {
+    const done = () => {
+      dialog.removeEventListener('close', done);
+      resolve();
+    };
+    dialog.addEventListener('close', done);
+  });
+}
+function importWhen(value) {
+  if (!value) return '';
+  const time = new Date(value);
+  if (isNaN(time.getTime())) return value;
+  const pad = function (n) { return (n < 10 ? '0' : '') + n; };
+  return time.getFullYear() + '-' + pad(time.getMonth() + 1) + '-' + pad(time.getDate()) + ' ' + pad(time.getHours()) + ':' + pad(time.getMinutes());
+}
+function shanghaiDay(value) {
+  const time = new Date(value);
+  if (isNaN(time.getTime())) return '';
+  return new Intl.DateTimeFormat('sv-SE', {timeZone: 'Asia/Shanghai'}).format(time);
+}
+function appendImportCells(tr, values) {
+  values.forEach(text => {
+    const td = document.createElement('td');
+    td.textContent = text;
+    tr.appendChild(td);
+  });
+}
+function loadImportLog() {
+  const box = el('importLogToggle');
+  const body = el('importLogRows');
+  body.textContent = '';
+  return workbench.request('/transactions/import/records').then(rows => {
+    const today = chinaToday();
+    const records = (rows || []).filter(item => shanghaiDay(item.at) === today);
+    box.hidden = !records.length;
+    records.forEach(item => {
+      const tr = document.createElement('tr');
+      appendImportCells(tr, [importWhen(item.at), item.actor || '—', item.filename || '', item.businessDay || '',
+        String(Number(item.importedRows) || 0), String(Number(item.matchedRows) || 0),
+        String(Number(item.missingLetterRows) || 0), String(Number(item.mismatchRows) || 0),
+        String(Number(item.missingTransactionRows) || 0)]);
+      body.appendChild(tr);
+    });
+  }).catch(() => { box.hidden = true; });
+}
 function displayRetained(heading,result) {
-  el('msg').textContent=heading+'：'+importSummary(result);
+  el('msg').textContent=heading+'\n'+importStatusLine(result);
   retainedDifferences=result.retainedDifferences;
   showMoreDifferences();
   el('retainedResult').hidden=false;
 }
 
 el('moreRetained').addEventListener('click',showMoreDifferences);
-el('import').addEventListener('click',async()=>{
+el('importLogToggle').addEventListener('click', () => {
+  const dialog = el('importLog');
+  if (!dialog.open) dialog.showModal();
+});
+el('close-import-log').addEventListener('click', () => el('importLog').close());
+el('imp').addEventListener('close', () => {
+  const dialog = el('importLog');
+  if (dialog.open) dialog.close();
+});
+el('import').addEventListener('click',()=>{
   el('imp').showModal();
+  loadImportLog();
   if(el('csv').disabled)return;
-  const request=++importReportVersion;
+  ++importReportVersion;
   resetImportResult();
   el('msg').textContent='';
-  try{
-    const latest=await workbench.request('/transactions/import/latest');
-    if(request!==importReportVersion||!el('imp').open||!latest)return;
-    const heading='最近一次导入 '+latest.filename;
-    if(latest.retainedRows)displayRetained(heading,latest);
-    else el('msg').textContent=heading+'：'+importSummary(latest);
-  }catch(error){
-    if(request===importReportVersion && el('imp').open)el('msg').textContent='读取最近导入结果失败：'+error.message;
-  }
 });
 el('close-import').addEventListener('click',()=>el('imp').close());
 el('csv').addEventListener('change',async e=>{
@@ -830,13 +961,6 @@ el('csv').addEventListener('change',async e=>{
   input.disabled=true;resetImportResult();el('msg').textContent='正在导入交易表…';
   try{
     let result=await workbench.submitFile('/transactions/import',file);
-    if(result.needsFutureConfirm){
-      const proceed=await askFutureRate(result.futureRows||[]);
-      if(!proceed){
-        el('msg').textContent='已取消导入';
-        return;
-      }
-    }
     if(result.needsConfirm){
       const choice=await askReimport(result.conflicts||[]);
       if(choice==null){
@@ -844,15 +968,16 @@ el('csv').addEventListener('change',async e=>{
         return;
       }
       el('msg').textContent=choice==='yes'?'正在重新导入交易表…':'正在导入其余交易…';
-      const futureAck=result.needsFutureConfirm?'ackFuture=1&':'';
-      result=await workbench.submitFile('/transactions/import?'+futureAck+'replace='+(choice==='yes'?'1':'0'),file);
-    }else if(result.needsFutureConfirm){
-      el('msg').textContent='正在导入交易表…';
-      result=await workbench.submitFile('/transactions/import?ackFuture=1',file);
+      result=await workbench.submitFile('/transactions/import?replace='+(choice==='yes'?'1':'0'),file);
     }
     workbench.notifyReconciliation();
+    if (result.businessDay) el('tradeDay').value = result.businessDay;
     const summary=importSummary(result);
-    if(result.retainedRows){
+    if(result.failures && result.failures.length){
+      el('imp').close();
+      await showImportFailures(result.failures);
+      if(result.appliedRows) toast(summary);
+    }else if(result.retainedRows){
       displayRetained(file.name,result);
       if(!el('imp').open)toast(summary+'。可在“导入交易表”查看差异');
     }else{
@@ -860,6 +985,7 @@ el('csv').addEventListener('change',async e=>{
       toast(summary);
     }
     await refresh();
+    loadImportLog();
   }catch(error){el('msg').textContent=error.message;if(!el('imp').open)toast(error.message);}
   finally{input.disabled=false;input.value='';}
 });
@@ -930,10 +1056,6 @@ async function pollUpload(batch) {
         const state=row.status;
         if(!Object.hasOwn(uploadStates,state)) throw new Error('识别状态暂不可用');
         item.state=state;
-        if(state==='OVERWRITE_CONFIRM' && !item.confirming){
-          item.confirming=true;
-          item.conflicts=row.conflicts || [];
-        }
         if(!inQueue(item))finished=true;
       }
     }
@@ -948,84 +1070,9 @@ async function pollUpload(batch) {
       scheduleUploadPoll(batch,1500);
     }
   }
-  if(currentUpload!==batch || batch.settling) return;
-  batch.settling=true;
-  try {
-    let item=batch.items.find(overwritePending);
-    while(item && currentUpload===batch){
-      const ok=await settleOverwrite(batch, item);
-      if(!ok) break;
-      item=batch.items.find(overwritePending);
-    }
-  } finally {
-    batch.settling=false;
-  }
   scheduleUploadPoll(batch,1500);
 }
 
-function overwriteLine(item) {
-  const period = item.period ? item.period + ' 起' : '未标明';
-  return item.branch + ' / ' + item.product + '、' + item.account + '账号、' + period + '时间段核对结果为“一致”，存在利率' + (fmt(item.rate) || item.rate) + '，是否需要覆盖？';
-}
-function askOverwrite(conflicts, filename) {
-  const body = el('overwriteBody');
-  body.textContent = '';
-  if (filename) {
-    const name = document.createElement('p');
-    name.className = 'fileInfo';
-    name.textContent = '文件：' + filename;
-    body.appendChild(name);
-  }
-  const lines = conflicts.length ? conflicts : [];
-  if (!lines.length) {
-    const p = document.createElement('p');
-    p.textContent = '同一支行、产品和账号的该时间段已有利率，是否需要覆盖？';
-    body.appendChild(p);
-  }
-  lines.forEach(item => {
-    const p = document.createElement('p');
-    p.textContent = overwriteLine(item);
-    body.appendChild(p);
-  });
-  const dialog = el('overwrite');
-  dialog.returnValue = '';
-  dialog.showModal();
-  return new Promise(resolve => {
-    const done = () => {
-      dialog.removeEventListener('close', done);
-      resolve(dialog.returnValue === 'yes');
-    };
-    dialog.addEventListener('close', done);
-  });
-}
-function futureRateLine(item) {
-  return '第' + item.row + '行、' + item.party + '关联方类型、' + item.account + '账号、' + item.effectiveDate + '生效时间未提前配置区间年利率。';
-}
-function askFutureRate(rows) {
-  const body = el('futureRateBody');
-  body.textContent = '';
-  const lines = rows.length ? rows : [];
-  if (!lines.length) {
-    const p = document.createElement('p');
-    p.textContent = '生效时间为未来日期，未提前配置区间年利率。';
-    body.appendChild(p);
-  }
-  lines.forEach(item => {
-    const p = document.createElement('p');
-    p.textContent = futureRateLine(item);
-    body.appendChild(p);
-  });
-  const dialog = el('futureRate');
-  dialog.returnValue = '';
-  dialog.showModal();
-  return new Promise(resolve => {
-    const done = () => {
-      dialog.removeEventListener('close', done);
-      resolve(dialog.returnValue === 'yes');
-    };
-    dialog.addEventListener('close', done);
-  });
-}
 function reimportLine(item) {
   const party = item.matchedParty || item.party;
   return party + '关联方类型、' + item.account + '账号、' + item.effectiveDate + '生效时间导入过交易表数据且核对结果为“一致”，是否需要重新导入交易表。';
@@ -1056,30 +1103,6 @@ function askReimport(conflicts) {
     };
     dialog.addEventListener('close', done);
   });
-}
-async function settleOverwrite(batch, item) {
-  const accept = await askOverwrite(item.conflicts || [], item.name);
-  if(currentUpload!==batch) return false;
-  if(!item.overwriteKey) item.overwriteKey = crypto.randomUUID();
-  try {
-    await workbench.request('/sources/' + encodeId(item.id) + '/overwrite', {method:'POST', json:{accept:accept}, key:item.overwriteKey});
-    item.answered = true;
-    item.state = accept ? 'COMPLETED' : 'OVERWRITE_KEPT';
-    toast(accept ? '已覆盖与交易表一致的时段；其余重叠时段仍保留原利率' : '已保留原利率函');
-    workbench.notifyReconciliation();
-    await refresh();
-    renderUploadProgress();
-    return true;
-  } catch (error) {
-    // 失败后保持待确认，换新幂等键，稍后可再弹窗，避免僵死在 UPLOAD_FAILED
-    item.answered = false;
-    item.confirming = true;
-    item.state = 'OVERWRITE_CONFIRM';
-    item.overwriteKey = crypto.randomUUID();
-    toast(error.message + '，请稍后再次确认覆盖');
-    renderUploadProgress();
-    return false;
-  }
 }
 
 workbench.onFileChosen(el('upload'),el('doc'),async files=>{

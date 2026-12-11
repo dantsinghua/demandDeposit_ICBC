@@ -666,12 +666,27 @@ class RateOperations:
                 previous['sources'].append(source)
             if not chains[slot] or chains[slot][-1] != v['id']:
                 chains[slot].append(v['id'])
-        result = []
+        identities = defaultdict(list)
         for slot, versions in grouped.items():
-            for ident,v in versions.items():
-                active = ident == chains[slot][-1]
+            for ident, v in versions.items():
+                key = (v.get('bank_id') or '', v.get('product_code') or '', v.get('account') or '',
+                       (v.get('effective_date') or '').replace('-', ''))
+                identities[key].append((slot, ident, v))
+        result = []
+        for items in identities.values():
+            def posted_at(row):
+                stamps = [source.get('created_at') or '' for source in row.get('sources') or [] if isinstance(source, dict)]
+                return min(stamps) if stamps else ''
+            ordered = sorted(items, key=lambda item: (
+                (item[2].get('business_date') or '').replace('-', ''),
+                posted_at(item[2]),
+                chains[item[0]].index(item[1]) if item[1] in chains[item[0]] else 0))
+            chain_ids = [ident for _, ident, _ in ordered]
+            active_id = chain_ids[-1]
+            for _, ident, v in ordered:
+                active = ident == active_id
                 if active or history:
-                    result.append(dict(v,active=active,correction_chain=chains[slot]))
+                    result.append(dict(v, active=active, correction_chain=chain_ids))
         return sorted(result,key=lambda r:(r['business_date'],r['effective_date'],r['id']),reverse=True)
 
     def ledger(self,history=False):

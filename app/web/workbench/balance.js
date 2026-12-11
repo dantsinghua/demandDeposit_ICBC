@@ -199,12 +199,14 @@ function render(data) {
   const prefix=state.tab==='quarter'?periodLabel(data.period):'';
   by('summary').textContent=(prefix?prefix+'　·　':'')+'共 '+data.total+' 条';
   const size=Number(data.pageSize), max=Math.max(1,Math.ceil(data.total/size));
-  const previous=make('button','‹'),next=make('button','›');
-  previous.type=next.type='button';
-  previous.dataset.step='-1';next.dataset.step='1';
-  previous.setAttribute('aria-label','上一页');next.setAttribute('aria-label','下一页');
-  previous.disabled=state.page<=1;next.disabled=state.page>=max;
-  by('balPages').replaceChildren(previous,document.createTextNode(state.page+' / '+max),next);
+  const pages=by('balPages');
+  pages.replaceChildren();
+  for (let number=1; number<=max; number+=1) {
+    const button=make('button',String(number),number===state.page?'active':'');
+    button.type='button';
+    button.dataset.page=String(number);
+    pages.append(button);
+  }
 }
 async function refresh(reset=false) {
   clearTimeout(recognitionTimer);
@@ -260,9 +262,11 @@ by('balanceTable').querySelector('thead').addEventListener('change',e=>{
   refresh(true);
 });
 by('balPages').addEventListener('click',e=>{
-  const step=Number(e.target.closest('[data-step]')?.dataset.step);
-  if(!step||state.busy)return;
-  state.page+=step;
+  const button=e.target.closest('[data-page]');
+  if(!button||state.busy)return;
+  const page=Number(button.dataset.page);
+  if(!page||page===state.page)return;
+  state.page=page;
   refresh();
 });
 by('exportBtn').addEventListener('click',async()=>{

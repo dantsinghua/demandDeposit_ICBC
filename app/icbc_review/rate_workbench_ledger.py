@@ -1,4 +1,5 @@
 """Durable workbench posting evidence and idempotent delivery to the existing success ledger."""
+from collections import defaultdict
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 import json
@@ -206,12 +207,61 @@ def _ledger_still_consistent(row, consistent):
     return bool(account and day and rate is not None and (account, day, rate) in consistent)
 
 
+def _row_import(row):
+    sources = [item for item in (row.get('sources') or []) if isinstance(item, dict)]
+    if not sources:
+        return '', ''
+    source = max(sources, key=lambda item: item.get('created_at') or '')
+    return source.get('batch_id') or source.get('filename') or '', source.get('created_at') or ''
+
+
+def _segment_import(row):
+    batch, stamp = _row_import(row)
+    sources = [item for item in (row.get('sources') or []) if isinstance(item, dict)]
+    source = max(sources, key=lambda item: item.get('created_at') or '') if sources else {}
+    start = (source.get('letter_start') or '').replace('-', '')
+    effective = (row.get('effective_date') or '').replace('-', '')
+    return batch, stamp, start, effective
+
+
+def _latest_maintenance_rows(rows):
+    """同一账号的台账只留最新利率维护日。同一利率段只留一笔：同一批取最晚生效时间，不同批取最后一次导入。"""
+    latest_day = {}
+    loose = []
+    for row in rows:
+        account = (row.get('account') or '').strip()
+        if not account:
+            loose.append(row)
+            continue
+        day = (row.get('business_date') or '').replace('-', '')
+        if account not in latest_day or day > latest_day[account]:
+            latest_day[account] = day
+    groups = defaultdict(list)
+    for row in rows:
+        account = (row.get('account') or '').strip()
+        if not account:
+            continue
+        day = (row.get('business_date') or '').replace('-', '')
+        if day != latest_day.get(account):
+            continue
+        batch, stamp, start, effective = _segment_import(row)
+        key = (account, start) if start else (account, 'effective:' + effective)
+        groups[key].append((stamp, effective, batch, row))
+    kept = list(loose)
+    for group in groups.values():
+        lead = max(group, key=lambda item: (item[0], item[1]))
+        same_batch = [item for item in group if item[2] == lead[2]]
+        kept.append(max(same_batch, key=lambda item: item[1])[3])
+    return kept
+
+
 def success_ledger(store,operations,query,*,export=False,consistent=None):
     deliver(store,operations)
     history = query.get('history','')
     rows = operations.ledger(history=history=='1' or history==['1'])
     if consistent is not None:
         rows = [row for row in rows if _ledger_still_consistent(row, consistent)]
+    rows = _latest_maintenance_rows(rows)
     # The original rows and frozen department remain intact. Emit the agreed
     # nine columns from a separate read projection, including old records.
     values = [dict(r,department='',institution_display=r['institution'],

@@ -141,9 +141,7 @@ class WorkbenchHttp:
             return response(201,self.store.upload_source(name,data,ext,lambda path,sid: blank(path,sid,self.app.ocr),key=key,actor=actor))
         if len(parts)==3 and parts[0]=='sources' and parts[2]=='overwrite' and method=='POST':
             payload=read_json(headers,body)
-            out=self.store.resolve_overwrite(parts[1],payload.get('accept'),actor=actor,key=key)
-            self._deliver_safe()
-            return response(200,out)
+            return response(200,self.store.resolve_overwrite(parts[1],payload.get('accept'),actor=actor,key=key))
         if len(parts)==2 and parts[0]=='sources' and method=='DELETE':
             self.store.discard_source(parts[1],version(headers),actor=actor)
             return response(204,b'')
@@ -166,39 +164,28 @@ class WorkbenchHttp:
                 return response(200,path.read_bytes(),MIME.get(path.suffix[1:],'application/octet-stream'),
                                 {'Content-Disposition':content_disposition(name)})
         if parts==['letters'] and method=='POST':
-            out=self.store.create_letter(read_json(headers,body),key=key,actor=actor)
-            self._deliver_safe()
-            return response(201,out)
+            return response(201,self.store.create_letter(read_json(headers,body),key=key,actor=actor))
         if parts[0]=='letters' and len(parts)>=2:
             ident=parts[1]
             if len(parts)==2:
                 if method=='GET':
                     return response(200,self.store.get_letter(ident))
                 if method=='PUT':
-                    out=self.store.save_letter(ident,version(headers),read_json(headers,body),actor=actor)
-                    self._deliver_safe()
-                    return response(200,out)
+                    return response(200,self.store.save_letter(ident,version(headers),read_json(headers,body),actor=actor))
                 if method=='DELETE':
                     self.store.delete_letter(ident,version(headers),actor=actor)
-                    self._deliver_safe()
                     return response(204,b'')
             if parts[2:]==['accounts'] and method=='POST':
-                out=self.store.add_account(ident,version(headers),read_json(headers,body),key=key,actor=actor)
-                self._deliver_safe()
-                return response(200,out)
+                return response(200,self.store.add_account(ident,version(headers),read_json(headers,body),key=key,actor=actor))
             if len(parts)==4 and parts[2]=='accounts':
                 if method=='DELETE':
-                    out=self.store.delete_account(ident,parts[3],version(headers),actor=actor)
-                    self._deliver_safe()
-                    return response(200,out)
+                    return response(200,self.store.delete_account(ident,parts[3],version(headers),actor=actor))
                 if method=='PUT':
-                    out=self.store.edit_account(ident,parts[3],version(headers),read_json(headers,body),actor=actor)
-                    self._deliver_safe()
-                    return response(200,out)
+                    return response(200,self.store.edit_account(ident,parts[3],version(headers),read_json(headers,body),actor=actor))
             if len(parts)==5 and parts[2]=='accounts' and parts[4]=='rates' and method=='PUT':
-                out=self.store.edit_account_rates(ident,parts[3],version(headers),read_json(headers,body),actor=actor)
-                self._deliver_safe()
-                return response(200,out)
+                return response(200,self.store.edit_account_rates(ident,parts[3],version(headers),read_json(headers,body),actor=actor))
+        if parts==['transactions','import','records'] and method=='GET':
+            return response(200,comparisons.transaction_import_records(self.store))
         if parts==['transactions','import','latest'] and method=='GET':
             return response(200,comparisons.latest_transaction_import(self.store))
         if parts==['transactions','import'] and method=='POST':
@@ -271,14 +258,6 @@ class WorkbenchHttp:
 
     def deliver(self):
         comparisons.deliver(self.store,self.operations)
-
-    def _deliver_safe(self):
-        if self.operations is None:
-            return
-        try:
-            self.deliver()
-        except WorkbenchError:
-            pass
 
     def run_once(self):
         for sid in self.store.pending_recognitions(limit=1):
