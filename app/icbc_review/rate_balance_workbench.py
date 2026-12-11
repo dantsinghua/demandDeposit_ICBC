@@ -635,7 +635,7 @@ class BalanceWorkbench:
         if tab not in ('daily','quarter'):error('核对页签无效')
         try:page=int(query.get('page',1));size=int(query.get('pageSize',10))
         except (TypeError,ValueError):error('分页参数无效')
-        if page<1 or size not in (10,20,50):error('分页参数无效')
+        if page<1 or size not in (10,20,50,100):error('分页参数无效')
         with self._snapshot() as (wb,op):
             rows,doc=self._view(wb,op,day,tab)
             selected,options=self._filter(rows,query);total=len(selected)

@@ -51,7 +51,7 @@ function renderFields() {
       html+='<label>适用组<select id="edit-group">'+state.groups.map((g,i)=>
         '<option value="'+i+'" '+(i===state.selected?'selected':'')+'>第 '+(i+1)+' 组 · '+g.accounts.length+' 户</option>').join('')+'</select></label>';
     }
-    html+=fieldMarkup('bank','银行机构（支行）',group.bank)+'<h3>文件利率段 <small>适用于全部 '+group.accounts.length+' 个产品户</small></h3>';
+    html+=fieldMarkup('bank','银行机构（支行）',group.bank)+fieldMarkup('signedDate','落款时间',group.signedDate||'','date',true)+'<h3>文件利率段 <small>适用于全部 '+group.accounts.length+' 个产品户</small></h3>';
     html+=group.segments.map((s,i)=>'<div class="seg"><div class="segTop"><b>第 '+(i+1)+' 段</b><button type="button" data-remove="'+
       esc(s.segmentId)+'" '+(group.segments.length===1?'disabled':'')+'>移除</button></div>'+
       fieldMarkup(s.segmentId+'.effectiveDate','生效日期',s.effectiveDate,'date')+
@@ -103,6 +103,7 @@ function bindInput(e) {
   const key=e.target.dataset.key,state=editor,group=getGroup();
   if (!key || !group) return;
   if(key==='bank')group.bank=e.target.value;
+  else if(key==='signedDate')group.signedDate=e.target.value;
   else {const {item,field}=editObject(group,key); if(item)item[field]=e.target.value;}
   state.dirty=true;
 }
@@ -214,6 +215,7 @@ function updateDraft(state,result) {
     }
     state.groups=data.map(value=>{
       const g=groupDraft(value);
+      if(!g.signedDate && result.signedDate)g.signedDate=result.signedDate;
       if(!g.segments.length)g.segments=[freshSegment()];
       if(!g.accounts.length)g.accounts=[freshAccount()];
       return g;
@@ -497,9 +499,8 @@ function controls(state) {
   el('save').disabled=saving||waiting||!state.ready;
   const manual=needsFileReview(state.review);
   el('formLabel').textContent=(editingAccount(state.mode)?'产品户信息':'文件设置')+(manual?'':' · 无需复核');
-  const classifying=state.analysisPending && !state.review.reviewPolicy && typeof state.review.reviewRequired!=='boolean';
-  el('verify').hidden=state.mode!=='file'||!manual||classifying||!state.ready;
-  el('verify').disabled=el('verify').hidden||saving;
+  el('verify').hidden=true;
+  el('verify').disabled=true;
   el('fields').inert=saving||waiting;
   el('viewer').inert=saving||waiting;
   el('modal').querySelectorAll('.close').forEach(b=>b.disabled=saving);
@@ -543,7 +544,7 @@ async function openEditor(mode, group, accountId=null) {
   el('modal').classList.toggle('fit', editingAccount(mode));
   el('formLabel').textContent=editingAccount(mode)?'产品户信息':'文件设置';
   documentLabel(state);el('fields').replaceChildren();
-  el('save').textContent='保存';el('verify').hidden=mode!=='file';
+  el('save').textContent='确认';el('verify').hidden=true;
   el('viewer').textContent='正在读取原文…';
   if(!el('modal').open)el('modal').showModal();
   controls(state);
@@ -606,7 +607,7 @@ function hydrateGroup(state,group,action) {
   for(const a of [...state.autoAnchors,...group.anchors]){
     if(keys.has(a.fieldKey) && (a.box || a.textRange) && (anchors.get(a.fieldKey)?.origin!=='MANUAL'||a.origin==='MANUAL'))anchors.set(a.fieldKey,a);
   }
-  return {bank:group.bank,accounts:group.accounts.map(a=>({accountId:a.accountId,productName:a.productName,productCode:a.productCode,
+  return {bank:group.bank,signedDate:group.signedDate||'',accounts:group.accounts.map(a=>({accountId:a.accountId,productName:a.productName,productCode:a.productCode,
     bankAccount:a.bankAccount,paymentAccount:a.paymentAccount||null})),segments:group.segments.map(s=>({
       segmentId:s.segmentId,effectiveDate:s.effectiveDate,annualRatePct:s.annualRatePct})),
     anchors:Array.from(anchors.values()), action};
@@ -629,7 +630,7 @@ async function saveEditor(action) {
   if(action==='SAVE' && state.mode==='file' && state.committed && !state.dirty && group.comparisonBasis==='MANUAL_SAVE'){
     el('modal').close();return;
   }
-  if(action==='CONFIRM_REVIEW' && (el('verify').hidden || !needsFileReview(state.review)))return;
+  if(action==='CONFIRM_REVIEW' && !needsFileReview(state.review))return;
   if(action!=='KEEP'&&!el('editor').reportValidity())return;
   const resolutions=Array.from(state.resolutions,([clauseId,segmentId])=>({clauseId,segmentId}));
   if(creating(state)&&action!=='KEEP'){
@@ -699,15 +700,15 @@ async function saveEditor(action) {
     }else if(action==='CONFIRM_REVIEW'){
       toast(result&&result.removed
         ? '已确认复核，该利率函已删除。成功台账和季末余额核对里不再一致的旧记录已去掉'
-        : '已确认复核，总览与核对结果已按新规则更新');
+        : '复核通过，利率函总览已更新。');
       await refresh();
     }else if(pending){
       await refresh();
       guidePendingReview(state.mode==='addAccount'
-        ? '已添加产品户，总览仍保持原内容。请到「待复核利率函」确认复核后再生效'
+        ? '已添加产品户，总览仍保持原内容。请在「利率函总览」打开该函，确认复核后再生效'
         : state.mode==='account'
-          ? '已修改产品户，总览仍保持原内容。请到「待复核利率函」确认复核后再生效'
-          : '已保存文件设置，总览仍保持原内容。请到「待复核利率函」确认复核后再生效');
+          ? '已修改产品户，总览仍保持原内容。请在「利率函总览」打开该函，确认复核后再生效'
+          : '已保存文件设置，总览仍保持原内容。请在「利率函总览」打开该函，确认复核后再生效');
     }else{
       toast(state.draftRow&&!result?.letterId?'已保存产品户':'已保存并更新核对结果');
       await refresh();
@@ -719,7 +720,12 @@ async function saveEditor(action) {
     }
   }
 }
-el('editor').addEventListener('submit',e=>{e.preventDefault();saveEditor(e.submitter===el('verify')?'CONFIRM_REVIEW':'SAVE');});
+function confirmReview(state) {
+  if(!state || state.mode!=='file' || !state.ready)return false;
+  if(!needsFileReview(state.review) || state.review.reviewStatus!=='PENDING')return false;
+  return !(state.analysisPending && !state.review.reviewPolicy && typeof state.review.reviewRequired!=='boolean');
+}
+el('editor').addEventListener('submit',e=>{e.preventDefault();saveEditor(confirmReview(editor)?'CONFIRM_REVIEW':'SAVE');});
 el('modal').addEventListener('cancel', event => { event.preventDefault(); });
 el('modal').querySelectorAll('.close').forEach(b=>b.addEventListener('click',()=>{if(!editor?.saving)el('modal').close();}));
 el('modal').addEventListener('close',()=>{if(!el('modal').open){releaseEditor(editor);editor=null;el('viewer').replaceChildren();}});

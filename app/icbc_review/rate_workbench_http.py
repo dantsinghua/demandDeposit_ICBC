@@ -196,9 +196,9 @@ class WorkbenchHttp:
                     self._deliver_safe()
                     return response(200,out)
             if len(parts)==5 and parts[2]=='accounts' and parts[4]=='rates' and method=='PUT':
-                out=self.store.edit_account_rates(ident,parts[3],version(headers),read_json(headers,body),actor=actor)
-                self._deliver_safe()
-                return response(200,out)
+                return response(200,self.store.edit_account_rates(ident,parts[3],version(headers),read_json(headers,body),actor=actor))
+        if parts==['transactions','import','records'] and method=='GET':
+            return response(200,comparisons.transaction_import_records(self.store))
         if parts==['transactions','import','latest'] and method=='GET':
             return response(200,comparisons.latest_transaction_import(self.store))
         if parts==['transactions','import'] and method=='POST':

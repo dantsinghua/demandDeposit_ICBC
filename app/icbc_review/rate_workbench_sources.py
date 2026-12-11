@@ -23,6 +23,83 @@ from .rate_domain import business_warnings, normalize_rate
 from .rate_errors import RecognitionFailure
 
 W = '{' + WORD + '}'
+_SEAL_LABELED = re.compile(r'(?:签署|签发|出具|发信|打印)?日期[:：](\d{4})[年/.\-](\d{1,2})[月/.\-](\d{1,2})日?')
+_SEAL_BARE = re.compile(r'^(\d{4})[年/.\-](\d{1,2})[月/.\-](\d{1,2})日?$')
+
+
+def _seal_iso(year, month, day):
+    try:
+        return date(int(year), int(month), int(day)).isoformat()
+    except (TypeError, ValueError):
+        return ''
+
+
+def _seal_from_chunk(text):
+    """函最下面的落款时间。带「日期」的优先；没有标签时只看文末单独一行日期。"""
+    compact = re.sub(r'\s+', '', text or '')
+    labeled = []
+    for match in _SEAL_LABELED.finditer(compact):
+        found = _seal_iso(*match.groups())
+        if found:
+            labeled.append(found)
+    unique = list(dict.fromkeys(labeled))
+    if len(unique) == 1:
+        return unique[0], False
+    if len(unique) > 1:
+        return '', True
+    lines = [re.sub(r'\s+', '', line) for line in (text or '').splitlines() if line.strip()]
+    bare = []
+    for line in lines[-12:]:
+        match = _SEAL_BARE.fullmatch(line)
+        if not match:
+            continue
+        found = _seal_iso(*match.groups())
+        if found:
+            bare.append(found)
+    unique = list(dict.fromkeys(bare))
+    if len(unique) == 1:
+        return unique[0], False
+    if len(unique) > 1:
+        return '', True
+    return '', False
+
+
+def seal_date_from_sources(texts, pages, signed_raw=''):
+    chunks = []
+    if texts:
+        chunks.append('\n'.join(texts))
+    for page in pages or []:
+        if not isinstance(page, dict):
+            continue
+        if page.get('text'):
+            chunks.append(page.get('text'))
+        lines = page.get('lines') or []
+        if lines:
+            chunks.append('\n'.join((line.get('text') or '') if isinstance(line, dict) else str(line) for line in lines))
+    if signed_raw:
+        chunks.append(signed_raw)
+    found = []
+    conflict = False
+    for chunk in chunks:
+        value, bad = _seal_from_chunk(chunk)
+        if bad:
+            conflict = True
+        elif value:
+            found.append(value)
+    unique = list(dict.fromkeys(found))
+    if conflict or len(unique) > 1:
+        return '', True
+    if len(unique) == 1:
+        return unique[0], False
+    return '', False
+
+
+def seal_date_from_draft(draft):
+    if not isinstance(draft, dict):
+        return ''
+    pages = draft.get('previewPages') or []
+    texts = [page.get('text') or '' for page in pages if isinstance(page, dict) and page.get('text')]
+    return seal_date_from_sources(texts, [], '')[0]
 ACCOUNT_KEYS = {'productName': 'holder', 'productCode': 'product_code',
                 'bankAccount': 'account', 'paymentAccount': 'cnaps'}
 SIGNER_LABEL = re.compile(r'^(?:(?:[甲乙丙丁]方\()?存入方\)?|存款行|落款银行|落款机构|出函行|出函银行|出具机构|通知行|签发银行|银行机构\(支行\))\s*[:：]\s*')
@@ -735,6 +812,10 @@ def _assemble(draft,sid,result,texts,pages,fallback_only):
     draft['warnings'].extend(warnings)
     if conditional_hold:
         draft['warnings'].append('附条件条款或到期依据尚未核实，请对照原件复核')
+    seal, conflict = seal_date_from_sources(texts, pages, result.get('signed_date') or '')
+    draft['signedDate'] = seal
+    if conflict:
+        draft['warnings'].append('落款时间不一致，请核对原件')
     if not groups:
         draft['recognition'] = 'MANUAL'
     elif not draft['warnings'] and not clauses:
