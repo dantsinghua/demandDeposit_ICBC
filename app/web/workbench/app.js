@@ -729,7 +729,7 @@ el('rateEdit').addEventListener('close', async () => {
       json: {bank: letter.bank, accounts: accounts, segments: segments, anchors: letter.anchors || [], action: 'SAVE'}
     });
     await refresh();
-    toast('利率函总览已更新，已导入的交易表核对结果不变，后续导入交易表将按照最新的利率函核对。');
+    toast('利率函总览已更新，已导入的交易表核对结果不变，后续导入交易表将按照利率函的最新情况核对。');
   } catch (error) {
     toast(error.message);
   }
@@ -761,11 +761,16 @@ async function handleLetterAction(act, id, accountId) {
       uploadReview: group.reviewStatus==='PENDING'};
     el('confirm').returnValue = '';
     el('confirmTitle').textContent = '确认删除';
-    el('detail').textContent = acc
-      ? '删除产品户「' + acc.productName + '」及其交易匹配记录？同文件其他产品户保留。'
-      : (group.draftOnly
-        ? '删除上传的原件「' + group.filename + '」？'
-        : '删除「' + letterName + '」的利率函及其 ' + group.accountCount + ' 个产品户的全部核对记录？');
+    const detail = el('detail');
+    detail.replaceChildren();
+    if (acc) {
+      detail.textContent = '删除产品户「' + acc.productName + '」及其交易匹配记录？同文件其他产品户保留。';
+    } else if (group.draftOnly) {
+      detail.textContent = '删除上传的原件「' + group.filename + '」？';
+    } else {
+      detail.append('删除「' + letterName + '」的利率函？', document.createElement('br'),
+        '已导入的交易表核对结果不变，后续导入交易表将按照利率函的最新情况核对。');
+    }
     if (group.draftOnly && act === 'delFile' && group.uploadCount > 1) {
       el('detail').textContent += '本次只撤回所选上传，其他同原件回执保留。';
     }
@@ -866,15 +871,10 @@ function importStatusLine(result) {
   return parts.join('，');
 }
 function importSummary(result) {
-  const missing = result.missingAccountRows;
-  const unlocated = (result.unmatchedRows || 0) - (missing || 0);
-  const failed = result.failedRows || (result.failures ? result.failures.length : 0);
-  return '读取 '+result.importedRows+' 行，已采用 '+result.appliedRows+' 行，保留原值 '+result.retainedRows+' 行'+
-    (failed?'，未进入当天结果 '+failed+' 条':'')+
-    (result.keptMatchedRows?'，未重新导入已一致 '+result.keptMatchedRows+' 行':'')+
-    (result.reviewRequiredRows?'，待核对 '+result.reviewRequiredRows+' 行':'')+
-    (missing?'，未匹配交易 '+missing+' 行':'')+
-    (unlocated?'，'+(missing==null?'待核交易':'见账户核对明细')+' '+unlocated+' 行':'');
+  const matched = result.matchedRows || 0;
+  const missingLetter = result.missingLetterRows != null ? result.missingLetterRows : (result.missingAccountRows || 0);
+  const read = result.importedRows || 0;
+  return '读取' + read + '行：核对结果“一致”' + matched + '行，核对结果“缺失利率函”' + missingLetter + '行。';
 }
 
 function showImportFailures(failures) {
@@ -991,14 +991,12 @@ el('csv').addEventListener('change',async e=>{
   input.disabled=true;resetImportResult();el('msg').textContent='正在导入交易表…';
   try{
     let result=await workbench.submitFile('/transactions/import',file);
-    if(result.needsConfirm){
-      const choice=await askReimport(result.conflicts||[]);
-      if(choice==null){
-        el('msg').textContent='已取消导入';
-        return;
-      }
-      el('msg').textContent=choice==='yes'?'正在重新导入交易表…':'正在导入其余交易…';
-      result=await workbench.submitFile('/transactions/import?replace='+(choice==='yes'?'1':'0'),file);
+    if(result.needsPartialConfirm){
+      el('msg').textContent='';
+      const choice=await askPartialImport(result.checks||[]);
+      if(choice!=='yes') return;
+      el('msg').textContent='正在导入一致和缺失利率函…';
+      result=await workbench.submitFile('/transactions/import?ackPartial=1',file);
     }
     workbench.notifyReconciliation();
     if (result.businessDay) el('tradeDay').value = result.businessDay;
@@ -1009,7 +1007,7 @@ el('csv').addEventListener('change',async e=>{
       if(result.appliedRows) toast(summary);
     }else if(result.retainedRows){
       displayRetained(file.name,result);
-      if(!el('imp').open)toast(summary+'。可在“导入交易表”查看差异');
+      if(!el('imp').open)toast(summary);
     }else{
       el('imp').close();
       toast(summary);
@@ -1040,10 +1038,8 @@ function validateLetterFile(file) {
 }
 
 const uploadStates = {WAITING:'待上传', UPLOADING:'上传中', QUEUED:'排队中', PROCESSING:'识别中',
-  COMPLETED:'识别完成', NEEDS_REVIEW:'识别完成', UNRECOGNIZED:'未能识别', UNAVAILABLE:'原件已不可用', UPLOAD_FAILED:'上传失败',
-  OVERWRITE_CONFIRM:'待确认是否覆盖', OVERWRITE_KEPT:'已保留原利率'};
+  COMPLETED:'识别完成', NEEDS_REVIEW:'识别完成', UNRECOGNIZED:'未能识别', UNAVAILABLE:'原件已不可用', UPLOAD_FAILED:'上传失败'};
 const inQueue = item => item.state === 'QUEUED' || item.state === 'PROCESSING';
-const overwritePending = item => item.state === 'OVERWRITE_CONFIRM' && item.confirming && !item.answered;
 const recognized = item => item.state === 'COMPLETED' || item.state === 'NEEDS_REVIEW';
 let currentUpload, uploadPollTimer;
 const uploadLine = el('uploadQueue');
@@ -1054,7 +1050,7 @@ function renderUploadProgress() {
   if (!currentUpload) return;
   const items = currentUpload.items;
   const current = items.find(item=>item.state==='PROCESSING') || items.find(item=>item.state==='UPLOADING') ||
-    items.find(inQueue) || items.find(overwritePending) || items.find(item=>item.state==='WAITING') ||
+    items.find(inQueue) || items.find(item=>item.state==='WAITING') ||
     items.find(item=>!recognized(item)) || items[items.length-1];
   const status = currentUpload.delayed && inQueue(current) ? '状态待更新' : uploadStates[current.state];
   const suffix = ' '+status+'('+items.filter(recognized).length+'/'+items.length+')';
@@ -1065,7 +1061,7 @@ function renderUploadProgress() {
 }
 
 function scheduleUploadPoll(batch, delay) {
-  const pending = batch.items.some(inQueue) || batch.items.some(overwritePending);
+  const pending = batch.items.some(inQueue);
   if (currentUpload!==batch || batch.polling || uploadPollTimer || !pending) return;
   uploadPollTimer=setTimeout(()=>pollUpload(batch),delay);
 }
@@ -1095,41 +1091,56 @@ async function pollUpload(batch) {
     batch.polling=false;
     if(currentUpload===batch) {
       renderUploadProgress();
-      const asking=batch.items.some(item=>item.confirming && !item.answered);
-      if(finished && !asking && !batch.settling){workbench.notifyReconciliation();refresh();}
+      if(finished){workbench.notifyReconciliation();refresh();}
       scheduleUploadPoll(batch,1500);
     }
   }
   scheduleUploadPoll(batch,1500);
 }
 
-function reimportLine(item) {
-  const party = item.matchedParty || item.party;
-  return party + '关联方类型、' + item.account + '账号、' + item.effectiveDate + '生效时间导入过交易表数据且核对结果为“一致”，是否需要重新导入交易表。';
-}
-function askReimport(conflicts) {
-  const body = el('reimportBody');
+function askPartialImport(checks) {
+  const body = el('partialImportBody');
   body.textContent = '';
-  const lines = conflicts.length ? conflicts : [];
-  if (!lines.length) {
-    const p = document.createElement('p');
-    p.textContent = '该关联方类型、账号、生效时间导入过交易表数据且核对结果为“一致”，是否需要重新导入交易表。';
-    body.appendChild(p);
-  }
-  lines.forEach(item => {
-    const p = document.createElement('p');
-    p.textContent = reimportLine(item);
-    body.appendChild(p);
+  const lead = document.createElement('p');
+  lead.textContent = '本批次的交易数据存在核对结果为“不一致”或“缺记录”。点击“继续导入”只会导入核对结果为“一致”、“缺失利率函”的交易数据。';
+  body.appendChild(lead);
+  const scroll = document.createElement('div');
+  scroll.className = 'failScroll';
+  const table = document.createElement('table');
+  const head = document.createElement('thead');
+  const headRow = document.createElement('tr');
+  ['关联方类型', '账号', '利率', '生效时间', '核对结果', '说明'].forEach(name => {
+    const cell = document.createElement('th');
+    cell.scope = 'col';
+    cell.textContent = name;
+    headRow.appendChild(cell);
   });
-  const dialog = el('reimport');
+  head.appendChild(headRow);
+  const rows = document.createElement('tbody');
+  checks.forEach(item => {
+    const row = document.createElement('tr');
+    const values = [item.relatedPartyType || '', item.account || '', item.transactionRate || '—',
+      item.effectiveDate || '—', item.resultLabel || '', item.note || ''];
+    values.forEach((value, index) => {
+      const cell = document.createElement('td');
+      cell.textContent = value;
+      if (index === 4 && item.result === 'MISMATCH') cell.className = 'bad';
+      if (index === 4 && item.result === 'MISSING_TRANSACTION') cell.className = 'warn';
+      row.appendChild(cell);
+    });
+    rows.appendChild(row);
+  });
+  table.append(head, rows);
+  scroll.appendChild(table);
+  body.appendChild(scroll);
+  el('partialImportCount').textContent = '共 ' + checks.length + ' 条交易数据';
+  const dialog = el('partialImport');
   dialog.returnValue = '';
   dialog.showModal();
   return new Promise(resolve => {
     const done = () => {
       dialog.removeEventListener('close', done);
-      // Esc / 关闭：整次取消；yes=重新导入；no=不重新导入但仍导入其余行
-      const value = dialog.returnValue;
-      resolve(value === 'yes' || value === 'no' ? value : null);
+      resolve(dialog.returnValue === 'yes' ? 'yes' : null);
     };
     dialog.addEventListener('close', done);
   });
@@ -1151,7 +1162,10 @@ workbench.onFileChosen(el('upload'),el('doc'),async files=>{
       item.id=accepted.sourceId;
       item.state='QUEUED';
       scheduleUploadPoll(batch,0);
-    } catch { item.state='UPLOAD_FAILED'; }
+    } catch (error) {
+      item.state='UPLOAD_FAILED';
+      toast(error && error.message ? error.message : '上传失败');
+    }
   }
   renderUploadProgress();
   const first=batch.items.find(item=>item.id);

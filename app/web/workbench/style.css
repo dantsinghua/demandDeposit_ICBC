@@ -98,13 +98,7 @@ main:has(.ledger){flex:1 1 0;min-height:0;width:100%;display:grid;grid-template-
 #rateEdit p{margin:0 0 14px;color:#6d6166;font-size:14px}
 #rateEdit label{display:block;font-size:14px;color:#655860}
 #rateEdit input{display:block;width:100%;margin-top:4px;border:1px solid #ded7da;border-radius:7px;padding:8px;font:inherit}
-#overwrite{width:min(560px,92vw)}
-#overwrite form{padding:22px 22px 16px}
-#overwrite h2{margin:0 0 12px;font-size:18px}
-#overwrite p,#reimport p,#futureRate p{margin:0 0 10px;color:#3f383b;font-size:14px;line-height:1.6}
-#reimport{width:min(560px,92vw)}
-#reimport form{padding:22px 22px 16px}
-#reimport h2{margin:0 0 12px;font-size:18px}
+#futureRate p{margin:0 0 10px;color:#3f383b;font-size:14px;line-height:1.6}
 #futureRate{width:min(640px,92vw)}
 #futureRate form{padding:22px 22px 16px}
 #futureRate h2{margin:0 0 12px;font-size:18px}
@@ -119,15 +113,18 @@ main:has(.ledger){flex:1 1 0;min-height:0;width:100%;display:grid;grid-template-
 #retainedResult th,#retainedResult td{text-align:left;white-space:nowrap;padding:7px 10px}
 #retainedResult thead{position:sticky;top:0;background:#f7f5f6}
 #retainedResult #moreRetained{margin-top:8px}
-#importFail{width:min(920px,94vw)}
-#importFail form{padding:22px 22px 16px}
-#importFail h2{margin:0 0 8px;font-size:18px}
-#importFail p{margin:0 0 10px;color:#5c5154}
-#importFail .failScroll{max-height:40vh;overflow:auto;border:1px solid #e8e3e6;border-radius:8px}
-#importFail table{width:100%;border-collapse:collapse;font-size:13px}
-#importFail th,#importFail td{text-align:left;padding:8px 10px;white-space:nowrap}#importFail td:last-child{white-space:normal;min-width:240px}
-#importFail thead{position:sticky;top:0;background:#f7f5f6}
-#importFail tbody tr+tr td{border-top:1px solid #eee6e8}
+#importFail,#partialImport{width:min(920px,94vw)}
+#importFail form,#partialImport form{padding:22px 22px 16px}
+#importFail h2,#partialImport h2{margin:0 0 8px;font-size:18px}
+#importFail p,#partialImport p{margin:0 0 10px;color:#5c5154}
+#importFail .failScroll,#partialImport .failScroll{max-height:40vh;overflow:auto;border:1px solid #e8e3e6;border-radius:8px}
+#importFail table,#partialImport table{width:100%;border-collapse:collapse;font-size:13px}
+#importFail th,#importFail td,#partialImport th,#partialImport td{text-align:left;padding:8px 10px;white-space:nowrap}#importFail td:last-child,#partialImport td:last-child{white-space:normal;min-width:240px}
+#importFail thead,#partialImport thead{position:sticky;top:0;background:#f7f5f6}
+#importFail tbody tr+tr td,#partialImport tbody tr+tr td{border-top:1px solid #eee6e8}
+#partialImport .modalFoot span{margin-right:auto;color:#5c5154;font-size:14px}
+#partialImport td.bad{color:#9a2341}
+#partialImport td.warn{color:#8a5a12}
 
 .ident .accountOpeningBank{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 

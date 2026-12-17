@@ -699,14 +699,14 @@ async function saveEditor(action) {
     const results=(result?.groups||[result]).filter(Boolean);
     const pending=action!=='CONFIRM_REVIEW' && action!=='KEEP' && results.some(g=>g.reviewStatus==='PENDING');
     if(creating(state)){
-      toast(action==='KEEP'?'已保留原件，待确认条款归属':'已确认，利率函总览已更新，已导入的交易表核对结果不变，后续导入交易表将按照最新的利率函核对。');
+      toast(action==='KEEP'?'已保留原件，待确认条款归属':'已确认，利率函总览已更新，已导入的交易表核对结果不变，后续导入交易表将按照利率函的最新情况核对。');
       await uploadedLetterCreated(result?.letterId||result?.groups?.[0]?.letterId||'source:'+state.sourceId);
     }else if(action==='CONFIRM_REVIEW'){
       toast(result&&result.removed
-        ? '已确认复核，该利率函已删除。成功台账和季末余额核对里不再一致的旧记录已去掉'
+        ? '已删除。已导入的交易表核对结果不变，后续导入交易表将按照利率函的最新情况核对。'
         : (needsFileReview(state.review)
-          ? '复核通过，利率函总览已更新，已导入的交易表核对结果不变，后续导入交易表将按照最新的利率函核对。'
-          : '已确认，利率函总览已更新，已导入的交易表核对结果不变，后续导入交易表将按照最新的利率函核对。'));
+          ? '复核通过，利率函总览已更新，已导入的交易表核对结果不变，后续导入交易表将按照利率函的最新情况核对。'
+          : '已确认，利率函总览已更新，已导入的交易表核对结果不变，后续导入交易表将按照利率函的最新情况核对。'));
       await refresh();
     }else if(pending){
       await refresh();
@@ -716,7 +716,7 @@ async function saveEditor(action) {
           ? '已修改产品户，仍在待确认。点确认后进入利率函总览'
           : '已保存，仍在待确认。点确认后进入利率函总览');
     }else{
-      toast(state.draftRow&&!result?.letterId?'已保存产品户':'利率函总览已更新，已导入的交易表核对结果不变，后续导入交易表将按照最新的利率函核对。');
+      toast(state.draftRow&&!result?.letterId?'已保存产品户':'利率函总览已更新，已导入的交易表核对结果不变，后续导入交易表将按照利率函的最新情况核对。');
       await refresh();
     }
   }catch(e){

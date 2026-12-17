@@ -1779,39 +1779,6 @@ def _future_unconfigured(con, workspace, rows, day):
     return found
 
 
-def _consistent_reimports(con, workspace, rows):
-    """Rows whose party, account and effective date already reconciled as a match."""
-    letters, accounts, segments, transactions, _ = _read(con, workspace)
-    slots = _slots(letters, accounts, segments, include_review=True)
-    matched_days = defaultdict(list)
-    for number, txs in transactions.items():
-        for item in _compare_transactions(slots[number], txs):
-            if item.result != 'MATCH':
-                continue
-            tx = item.tx
-            party = (tx.get('related_party_type') or '').strip()
-            account = (tx.get('bank_account') or number or '').strip()
-            start = tx.get('effective_date') or ''
-            if account and start and party not in matched_days[(account, start)]:
-                matched_days[(account, start)].append(party)
-    conflicts, seen = [], set()
-    for row in rows:
-        party, account, start = (row[2] or '').strip(), (row[1] or '').strip(), row[5] or ''
-        key = (party, account, start)
-        # 同一账号、同一生效日只要已有「一致」，无论关联方相同、留空或换成另一种，都先确认。
-        if not (account and start and (account, start) in matched_days):
-            continue
-        if key in seen:
-            continue
-        seen.add(key)
-        item = {'party': party, 'account': account, 'effectiveDate': start}
-        others = [name for name in matched_days[(account, start)] if name != party]
-        if others:
-            item['matchedParty'] = '、'.join(others)
-        conflicts.append(item)
-    return conflicts
-
-
 def _pct(value):
     if isinstance(value, Decimal):
         text = format(value, 'f')
@@ -2251,44 +2218,12 @@ def _judge_span(tx, slots, import_day, actual):
     return 'MATCH', covered[-1], (covered[-1],)
 
 
-def _latest_effective_results(con, workspace, number, effective_dates):
-    """每个生效时间保留最近一个核对日的结果。"""
-    latest = {}
-    wanted = {day for day in effective_dates if day}
-    if not wanted:
-        return latest
-    for raw in con.execute('SELECT business_day, payload FROM wb_trade_days WHERE workspace_id=?', (workspace,)):
-        business_day = raw[0] or ''
-        if not business_day:
-            continue
-        try:
-            rows = json.loads(raw[1] or '[]')
-        except (TypeError, ValueError, json.JSONDecodeError):
-            continue
-        for row in rows if isinstance(rows, list) else []:
-            if not isinstance(row, dict):
-                continue
-            account = row.get('account') if isinstance(row.get('account'), dict) else {}
-            if (account.get('bankAccount') or '') != number:
-                continue
-            effective = row.get('effectiveDate') or ''
-            if effective not in wanted:
-                continue
-            if effective not in latest or business_day >= latest[effective][0]:
-                latest[effective] = (business_day, row.get('result'))
-    return latest
-
-
-def _ledger_import_action(results, prior_all_match):
-    """用交易表这次的核对结果决定台账。每笔都是一致才一起登记。
-    原来每笔都是一致，这次有一笔变成不一致，整个账号不再出现在台账。
-    这次没有利率函时，也不再保留原来的成功台账。"""
+def _ledger_import_action(results):
+    """用交易表这次的核对结果决定台账。一致才登记。
+    不一致、缺记录、缺失利率函不进成功台账，也不撤掉以前已经登记的台账。
+    同一批里的一致仍登记。"""
     results = list(results)
-    if 'MISSING_LETTER' in results:
-        return 'hide'
-    if prior_all_match and 'MISMATCH' in results:
-        return 'hide'
-    if results and all(item == 'MATCH' for item in results):
+    if any(item == 'MATCH' for item in results):
         return 'post'
     return 'leave'
 
@@ -2345,45 +2280,8 @@ def _revoke_account_postings(con, workspace, numbers):
         postings.revoke(con, workspace, stale)
 
 
-def _account_still_open(con, workspace, number, existing, matched_dates):
-    """账号上还有没被这次导入改成一致的不一致或然缺记录。"""
-    dates = set()
-    for tx in existing or []:
-        day = tx.get('effective_date') or ''
-        if day and day not in matched_dates:
-            dates.add(day)
-    if not dates:
-        return False
-    latest = _latest_effective_results(con, workspace, number, dates)
-    for day in dates:
-        result = (latest.get(day) or (None, None))[1]
-        if result in ('MISMATCH', 'MISSING_TRANSACTION'):
-            return True
-    return False
-
-
-def _demote_account_matches(con, workspace, matches, existing):
-    """一致按账号看。账号上还有不一致或然缺记录时，这次不能记成一致。"""
-    grouped = defaultdict(list)
-    for match in matches:
-        grouped[match.tx.get('bank_account') or ''].append(match)
-    kept, demoted = [], []
-    for number, group in grouped.items():
-        dates = {match.tx.get('effective_date') or '' for match in group}
-        dates.discard('')
-        if number and _account_still_open(con, workspace, number, existing.get(number, []), dates):
-            for match in group:
-                starts = match.segment_starts
-                if not starts and match.slot and match.slot.get('start'):
-                    starts = (match.slot.get('start'),)
-                demoted.append(_Comparison(match.tx, 'MISMATCH', None, segment_starts=starts or ()))
-            continue
-        kept.extend(group)
-    return kept, demoted
-
-
-def _sync_import_ledger(con, workspace, actor, matches, mismatches, gaps, missing, prior_all):
-    """按交易表核对结果登记或撤掉。这次留下的一致已经按账号看过，才登记进台账。
+def _sync_import_ledger(con, workspace, actor, matches, mismatches, gaps, missing):
+    """按本批次的核对结果登记或撤掉。这次的一致只看本批次是否盖住利率段。
     不同导入日都是一致时，不删更早的记录，导出台账取最新维护日。"""
     checked = defaultdict(dict)
     landed = {}
@@ -2406,7 +2304,7 @@ def _sync_import_ledger(con, workspace, actor, matches, mismatches, gaps, missin
     for number, results in checked.items():
         if not number:
             continue
-        action = _ledger_import_action(results.values(), prior_all.get(number))
+        action = _ledger_import_action(results.values())
         if action == 'hide':
             hide.add(number)
             continue
@@ -2432,8 +2330,9 @@ def _sync_import_ledger(con, workspace, actor, matches, mismatches, gaps, missin
 
 
 def _judge_account_rows(txs, slots, import_day, prior_match):
-    """账号里只要有一笔生效时间等于导入日，就按等于处理。
-    全部晚于导入日、而且以前有过一致时，只用生效时间最早的一笔去对导入日到它生效日的每一天；其余各笔只看自己的生效时间。"""
+    """本批次的利率段只看这批交易盖没盖住。不拿历史核对结果把这次的一致改成不一致。
+    有一笔生效日等于导入日，就各看各的生效日。
+    生效日全部晚于导入日时，才看这个账号以前有没有过一致。没有就记不一致；有过，才从导入日对到最早那笔生效日。"""
     dates = [tx.get('effective_date') or '' for tx in txs]
     valid = _valid_slots(slots, import_day)
     if any(day == import_day for day in dates if day and import_day):
@@ -2623,6 +2522,64 @@ def _merge_failure_notes(failures):
     return merged
 
 
+_REVIEW_LABEL = {
+    'MATCH': '一致',
+    'MISMATCH': '不一致',
+    'MISSING_TRANSACTION': '缺记录',
+    'MISSING_LETTER': '缺失利率函',
+    'DATE_OUTSIDE_PERIOD': '日期不在函载范围',
+    'SEGMENT_RECOGNITION_ERROR': '利率段识别异常',
+}
+
+
+def _review_item(tx, result, note):
+    return dict(sourceRow=tx.get('ordinal'), relatedPartyType=(tx.get('related_party_type') or '').strip(),
+                account=tx.get('bank_account') or '', transactionRate=_pct(tx.get('annual_rate_pct')),
+                effectiveDate=tx.get('effective_date') or '', result=result,
+                resultLabel=_REVIEW_LABEL.get(result, result), note=note or '')
+
+
+def _review_rows(matches, mismatches, gaps, missing, failures):
+    """每笔导入明细的检查情况。不一致、缺记录用来决定要不要先确认。"""
+    notes = {}
+    for item in failures:
+        key = (item.get('account') or '', item.get('sourceRow'))
+        text = (item.get('note') or '').strip()
+        if text and not notes.get(key):
+            notes[key] = text
+    rows, seen = [], set()
+
+    def add(tx, result):
+        key = (tx.get('bank_account') or '', tx.get('ordinal'))
+        if key in seen and key[1] is not None:
+            return
+        seen.add(key)
+        note = notes.get(key, '') if result in ('MISMATCH', 'MISSING_TRANSACTION') else ''
+        rows.append(_review_item(tx, result, note))
+
+    for match in matches:
+        add(match.tx, 'MATCH')
+    for match in mismatches:
+        add(match.tx, 'MISMATCH')
+    for match in gaps:
+        add(match.tx, 'MISSING_TRANSACTION')
+    for tx in missing:
+        add(tx, 'MISSING_LETTER')
+    for item in failures:
+        key = (item.get('account') or '', item.get('sourceRow'))
+        if key in seen:
+            continue
+        seen.add(key)
+        kind = item.get('kind') or ''
+        rows.append(dict(sourceRow=item.get('sourceRow'), relatedPartyType=(item.get('relatedPartyType') or '').strip(),
+                         account=item.get('account') or '', transactionRate=item.get('transactionRate') or '',
+                         effectiveDate=item.get('effectiveDate') or '', result=kind,
+                         resultLabel=_REVIEW_LABEL.get(kind, item.get('reason') or '未核对'),
+                         note=item.get('note') or ''))
+    rows.sort(key=lambda item: ((item.get('sourceRow') is None), item.get('sourceRow') or 0, item.get('account') or ''))
+    return rows
+
+
 def _collapse_same_batch(matches, mismatches, gaps):
     """同一批导入里，一个利率段只留生效时间最晚的一笔。"""
     buckets = defaultdict(list)
@@ -2786,12 +2743,12 @@ def _reject_past_effective(parsed, today):
                          '生效时间不能早于当前日期 %s。%s%s。' % (today.replace('-', ''), shown, tail))
 
 
-def import_transactions(store, filename, raw, key, actor, *, now=None, replace_matched=None, ack_future=False, operations=None):
+def import_transactions(store, filename, raw, key, actor, *, now=None, replace_matched=None, ack_future=False, ack_partial=False, operations=None):
     filename = clean_filename(filename)
     stamp = now if isinstance(now,str) else (now or datetime.now(timezone.utc)).isoformat()
     day = _iso_day(business_day(stamp))
     digest = sha256(raw).hexdigest()
-    request = {'filename':filename,'sha256':digest,'replaceMatched':replace_matched}
+    request = {'filename':filename,'sha256':digest,'replaceMatched':replace_matched,'ackPartial':bool(ack_partial)}
     if ack_future:
         request['ackFuture'] = True
     with store.connection(write=True) as con:
@@ -2803,8 +2760,7 @@ def import_transactions(store, filename, raw, key, actor, *, now=None, replace_m
             _reject_past_effective(parsed, day)
         def write():
             # 同一利率段只留一笔交易。后一天导入一致只记后一天，不改前一天。
-            _ensure_trade_days(con, store.workspace, stamp)
-            letters, accounts, segments, existing, _ = _read(con, store.workspace)
+            letters, accounts, segments, _, _ = _read(con, store.workspace)
             batch = uuid4().hex
             incoming = defaultdict(list)
             for row in parsed:
@@ -2812,21 +2768,27 @@ def import_transactions(store, filename, raw, key, actor, *, now=None, replace_m
                           legacy_document_id=batch, business_day=day)
                 incoming[tx['bank_account']].append(tx)
             prior = _accounts_with_prior_match(con, store.workspace, day)
-            prior_all = {}
-            for number in incoming:
-                dates = {tx.get('effective_date') or '' for tx in existing.get(number, [])}
-                dates.discard('')
-                results = _latest_effective_results(con, store.workspace, number, dates)
-                prior_all[number] = bool(dates) and all(
-                    (results.get(item) or (None, None))[1] == 'MATCH' for item in dates)
             failures, matches, missing, mismatches, gaps, withheld = _classify_import(
                 letters, accounts, segments, incoming, prior)
             matches, mismatches, gaps = _collapse_same_batch(matches, mismatches, gaps)
-            matches, demoted = _demote_account_matches(con, store.workspace, matches, existing)
-            mismatches.extend(demoted)
             failures.extend(_mismatch_notices(mismatches))
             failures = _merge_failure_notes(failures)
             failures.sort(key=lambda item: ((item.get('sourceRow') is None), item.get('sourceRow') or 0, item.get('account') or ''))
+            # 账号里有不一致或缺记录时先给用户看检查情况，确认前不写入。
+            if (mismatches or gaps) and not ack_partial:
+                checks = _review_rows(matches, mismatches, gaps, missing, failures)
+                return dict(needsPartialConfirm=True, needsConfirm=False, filename=filename, businessDay=day,
+                            importedRows=len(parsed), appliedRows=0, matchedRows=len(matches),
+                            missingLetterRows=len(missing), mismatchRows=len(mismatches),
+                            missingTransactionRows=len(gaps), checks=checks, failures=[], failedRows=0,
+                            retainedRows=0, retainedDifferences=[])
+            skipped_mismatch, skipped_gap = len(mismatches), len(gaps)
+            # 不一致、缺记录只计入导入记录，不写入当天核对结果。
+            # 不一致、缺记录、缺失利率函都不进成功台账，也不撤掉以前的台账。
+            if ack_partial:
+                mismatches, gaps = [], []
+                failures = [item for item in failures if item.get('kind') not in ('MISMATCH', 'MISSING_SEGMENT')]
+            _ensure_trade_days(con, store.workspace, stamp)
             applied = ([match.tx for match in matches] + [match.tx for match in mismatches]
                        + [match.tx for match in gaps] + list(missing))
             match_keys = {(match.tx.get('bank_account') or '', match.tx.get('effective_date') or '') for match in matches}
@@ -2862,7 +2824,8 @@ def import_transactions(store, filename, raw, key, actor, *, now=None, replace_m
                     if key in segment_keys or (same_day and (key in missing_keys or key in same_day_drop)):
                         con.execute('DELETE FROM transactions WHERE workspace_id=? AND transaction_id=?',
                                     (store.workspace, old['transaction_id']))
-                        if same_day:
+                        # 同一天被新的一致盖掉，才撤掉这一笔旧台账。只换成缺失利率函时不撤。
+                        if same_day and (key in segment_keys or key in same_day_drop):
                             revoked.append((old['legacy_document_id'], old['transaction_id']))
             ids = {match.slot['letter']['letter_id'] for match in matches if match.slot}
             if applied:
@@ -2881,7 +2844,7 @@ def import_transactions(store, filename, raw, key, actor, *, now=None, replace_m
                                 (store.workspace, ident))
                     store.audit(con, actor, 'IMPORT_REMATCH', ident, dict(old),
                                 dict(version=old['version']+1, review_status=old['review_status'], batch=batch))
-                _sync_import_ledger(con, store.workspace, actor, matches, mismatches, gaps, missing, prior_all)
+                _sync_import_ledger(con, store.workspace, actor, matches, mismatches, gaps, missing)
             if revoked:
                 postings.revoke(con, store.workspace, revoked)
             saved = _merge_saved_rows(_load_trade_rows(con, store.workspace, day), matches, missing, mismatches, gaps, withheld)
@@ -2890,20 +2853,22 @@ def import_transactions(store, filename, raw, key, actor, *, now=None, replace_m
             con.execute("""INSERT INTO wb_import_log(workspace_id,import_id,at,actor,filename,business_day,read_rows,applied_rows,failed_rows,match_rows,missing_letter_rows,mismatch_rows,gap_rows)
                            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                         (store.workspace, batch, stamp, actor or '', filename, day, len(parsed), len(applied), len(failures),
-                         len(matches), len(missing), len(mismatches), len(gaps)))
+                         len(matches), len(missing), skipped_mismatch, skipped_gap))
             _, stats, _ = _report(con, store.workspace, file_view=True)
             diff_count, missing_count = _letter_check_metrics(con, store.workspace, letters, accounts, segments, day)
             stats = dict(stats, mismatchSegmentCount=diff_count, missingTransactionCount=missing_count)
-            return dict(needsConfirm=False, importId=batch if applied else None, filename=filename, businessDay=day,
+            return dict(needsConfirm=False, needsPartialConfirm=False, importId=batch if applied else None, filename=filename, businessDay=day,
                         importedRows=len(parsed), appliedRows=len(applied), matchedRows=len(matches),
-                        missingLetterRows=len(missing), mismatchRows=len(mismatches), missingTransactionRows=len(gaps),
+                        missingLetterRows=len(missing), mismatchRows=skipped_mismatch, missingTransactionRows=skipped_gap,
+                        skippedMismatchRows=skipped_mismatch if ack_partial else 0,
+                        skippedGapRows=skipped_gap if ack_partial else 0,
                         reviewRequiredRows=0, missingAccountRows=len(missing), unmatchedRows=0,
                         retainedRows=0, retainedDifferences=[], failures=failures, failedRows=len(failures),
                         statistics=stats)
         result = store.idempotent(con,'importTransactions',key,request,write)
     # 核对结果和撤台账记在同一笔工作台事务里。提交成功后才同步到台账库。
     # 同步失败返回 503，同一幂等键重试只补同步，不会把当天核对结果再写一遍。
-    if operations is not None and isinstance(result, dict) and not result.get('needsConfirm') and not result.get('needsFutureConfirm'):
+    if operations is not None and isinstance(result, dict) and not result.get('needsConfirm') and not result.get('needsFutureConfirm') and not result.get('needsPartialConfirm'):
         postings.deliver(store, operations)
     return result
 
@@ -2927,7 +2892,7 @@ def _backfill_import_log(con, workspace):
             receipt = json.loads(raw or '{}')
         except (TypeError, ValueError, json.JSONDecodeError):
             continue
-        if not isinstance(receipt, dict) or receipt.get('needsConfirm') or receipt.get('needsFutureConfirm'):
+        if not isinstance(receipt, dict) or receipt.get('needsConfirm') or receipt.get('needsFutureConfirm') or receipt.get('needsPartialConfirm'):
             continue
         import_id = receipt.get('importId')
         if not receipt.get('filename') or not import_id:

@@ -209,8 +209,11 @@ class WorkbenchHttp:
             future=query.get('ackFuture',[None])
             if len(future)!=1 or future[0] not in (None,'1','0'):
                 raise RequestError(422,'INVALID_QUERY','请确认未来生效时间')
+            partial=query.get('ackPartial',[None])
+            if len(partial)!=1 or partial[0] not in (None,'1'):
+                raise RequestError(422,'INVALID_QUERY','请确认是否继续导入')
             replace_matched=None if choice[0] is None else choice[0]=='1'
-            return response(200,comparisons.import_transactions(self.store,name,data,key,actor,now=datetime.fromtimestamp(self.app.clock(),timezone.utc),replace_matched=replace_matched,ack_future=future[0]=='1',operations=self.operations))
+            return response(200,comparisons.import_transactions(self.store,name,data,key,actor,now=datetime.fromtimestamp(self.app.clock(),timezone.utc),replace_matched=replace_matched,ack_future=future[0]=='1',ack_partial=partial[0]=='1',operations=self.operations))
         if parts==['transactions','template'] and method=='GET':
             return response(200,comparisons.transaction_template(self.store),MIME_XLSX,
                             {'Content-Disposition':content_disposition('交易表导入模板.xlsx')})
