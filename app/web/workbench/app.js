@@ -1102,7 +1102,10 @@ function askPartialImport(checks) {
   const body = el('partialImportBody');
   body.textContent = '';
   const lead = document.createElement('p');
-  lead.textContent = '本批次的交易数据存在核对结果为“不一致”或“缺记录”。点击“继续导入”只会导入核对结果为“一致”、“缺失利率函”的交易数据。';
+  lead.append(
+    '本批次的交易数据存在核对结果为“不一致”或“缺记录”。',
+    document.createElement('br'),
+    '点击“继续导入”只会导入核对结果为“一致”、“缺失利率函”的交易数据。');
   body.appendChild(lead);
   const scroll = document.createElement('div');
   scroll.className = 'failScroll';
