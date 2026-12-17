@@ -498,9 +498,13 @@ function controls(state) {
   const waiting=state.watchUpload&&state.analysisPending;
   el('save').disabled=saving||waiting||!state.ready;
   const manual=needsFileReview(state.review);
+  const awaiting=awaitingOverviewConfirm(state.review);
+  const release=state.mode==='file' && awaiting;
   el('formLabel').textContent=(editingAccount(state.mode)?'产品户信息':'文件设置')+(manual?'':' · 无需复核');
-  el('verify').hidden=true;
-  el('verify').disabled=true;
+  el('save').textContent=awaiting?'保存':'确认';
+  el('verify').hidden=!release;
+  el('verify').disabled=saving||waiting||!state.ready;
+  if(release)el('verify').textContent='确认';
   el('fields').inert=saving||waiting;
   el('viewer').inert=saving||waiting;
   el('modal').querySelectorAll('.close').forEach(b=>b.disabled=saving);
@@ -630,7 +634,7 @@ async function saveEditor(action) {
   if(action==='SAVE' && state.mode==='file' && state.committed && !state.dirty && group.comparisonBasis==='MANUAL_SAVE'){
     el('modal').close();return;
   }
-  if(action==='CONFIRM_REVIEW' && !needsFileReview(state.review))return;
+  if(action==='CONFIRM_REVIEW' && !needsFileReview(state.review) && !awaitingOverviewConfirm(state.review))return;
   if(action!=='KEEP'&&!el('editor').reportValidity())return;
   const resolutions=Array.from(state.resolutions,([clauseId,segmentId])=>({clauseId,segmentId}));
   if(creating(state)&&action!=='KEEP'){
@@ -695,22 +699,24 @@ async function saveEditor(action) {
     const results=(result?.groups||[result]).filter(Boolean);
     const pending=action!=='CONFIRM_REVIEW' && action!=='KEEP' && results.some(g=>g.reviewStatus==='PENDING');
     if(creating(state)){
-      toast(action==='KEEP'?'已保留原件，待确认条款归属':'已保存并更新核对结果');
+      toast(action==='KEEP'?'已保留原件，待确认条款归属':'已确认，利率函总览已更新，已导入的交易表核对结果不变，后续导入交易表将按照最新的利率函核对。');
       await uploadedLetterCreated(result?.letterId||result?.groups?.[0]?.letterId||'source:'+state.sourceId);
     }else if(action==='CONFIRM_REVIEW'){
       toast(result&&result.removed
         ? '已确认复核，该利率函已删除。成功台账和季末余额核对里不再一致的旧记录已去掉'
-        : '复核通过，利率函总览已更新。');
+        : (needsFileReview(state.review)
+          ? '复核通过，利率函总览已更新，已导入的交易表核对结果不变，后续导入交易表将按照最新的利率函核对。'
+          : '已确认，利率函总览已更新，已导入的交易表核对结果不变，后续导入交易表将按照最新的利率函核对。'));
       await refresh();
     }else if(pending){
       await refresh();
-      guidePendingReview(state.mode==='addAccount'
-        ? '已添加产品户，总览仍保持原内容。请在「利率函总览」打开该函，确认复核后再生效'
+      toast(state.mode==='addAccount'
+        ? '已添加产品户，仍在待确认。点确认后进入利率函总览'
         : state.mode==='account'
-          ? '已修改产品户，总览仍保持原内容。请在「利率函总览」打开该函，确认复核后再生效'
-          : '已保存文件设置，总览仍保持原内容。请在「利率函总览」打开该函，确认复核后再生效');
+          ? '已修改产品户，仍在待确认。点确认后进入利率函总览'
+          : '已保存，仍在待确认。点确认后进入利率函总览');
     }else{
-      toast(state.draftRow&&!result?.letterId?'已保存产品户':'已保存并更新核对结果');
+      toast(state.draftRow&&!result?.letterId?'已保存产品户':'利率函总览已更新，已导入的交易表核对结果不变，后续导入交易表将按照最新的利率函核对。');
       await refresh();
     }
   }catch(e){
@@ -725,7 +731,13 @@ function confirmReview(state) {
   if(!needsFileReview(state.review) || state.review.reviewStatus!=='PENDING')return false;
   return !(state.analysisPending && !state.review.reviewPolicy && typeof state.review.reviewRequired!=='boolean');
 }
-el('editor').addEventListener('submit',e=>{e.preventDefault();saveEditor(confirmReview(editor)?'CONFIRM_REVIEW':'SAVE');});
+el('editor').addEventListener('submit',e=>{
+  e.preventDefault();
+  // 待确认里的「保存」只留在待确认。进入总览走旁边的「确认」。
+  const confirmNow=confirmReview(editor) && !awaitingOverviewConfirm(editor&&editor.review);
+  saveEditor(confirmNow?'CONFIRM_REVIEW':'SAVE');
+});
+el('verify').addEventListener('click',()=>{if(!editor?.saving)saveEditor('CONFIRM_REVIEW');});
 el('modal').addEventListener('cancel', event => { event.preventDefault(); });
 el('modal').querySelectorAll('.close').forEach(b=>b.addEventListener('click',()=>{if(!editor?.saving)el('modal').close();}));
 el('modal').addEventListener('close',()=>{if(!el('modal').open){releaseEditor(editor);editor=null;el('viewer').replaceChildren();}});

@@ -8,7 +8,7 @@ const differences = ['ALL','MATCH','MISSING_LETTER'];
 function chinaToday() {
   return new Intl.DateTimeFormat('sv-SE', {timeZone: 'Asia/Shanghai'}).format(new Date());
 }
-const labels = ['全部记录','仅看差异','待复核利率函'];
+const labels = ['全部记录','仅看差异','待确认利率函'];
 const tabKey = 'workbench.pageTab';
 function readPageTab() {
   try {
@@ -28,17 +28,16 @@ function toast(message) {
   const node = el('toast');
   node.textContent = message;
   clearTimeout(toastTimer);
-  if (typeof node.showPopover === 'function') {
-    try { node.hidePopover(); } catch (error) {}
-    node.showPopover();
-  } else {
-    node.style.display = 'block';
+  // 弹窗在最上层。提示也放到这一层，否则会被利率函、删除、导入这些窗口挡住。
+  node.style.display = 'block';
+  if (typeof node.showPopover === 'function' && !node.matches(':popover-open')) {
+    try { node.showPopover(); } catch (error) {}
   }
   toastTimer = setTimeout(() => {
-    if (typeof node.hidePopover === 'function') {
+    node.style.display = 'none';
+    if (typeof node.hidePopover === 'function' && node.matches(':popover-open')) {
       try { node.hidePopover(); } catch (error) {}
     }
-    node.style.display = 'none';
   }, 3500);
 }
 
@@ -122,11 +121,18 @@ function placeReasonTip(note) {
   tip.style.top = Math.max(8, top) + 'px';
 }
 function accountRows(group, item) { return accountRowList(group, item).join(''); }
+function periodText(start) {
+  return start ? start + ' 起' : '未标明时间段';
+}
 function accountRowList(group, item) {
   const account = item.account;
   const rows = group.draftOnly && !item.rows.length ?
     [{sequence:null,differentFields:[],result:'REVIEW_REQUIRED'}] : item.rows;
-  return rows.map(row => {
+  const merge = pageTab === 'review' && rows.length > 1;
+  const actions = account.accountId && (!group.draftOnly || group.draftGroupId)
+    ? actionButton('account','修改',group,account.accountId) + actionButton('delAccount','删除',group,account.accountId)
+    : '—';
+  return rows.map((row, index) => {
     const dateDiff = row.differentFields.includes('effectiveDate');
     const rateDiff = row.differentFields.includes('annualRatePct');
     const review = group.draftOnly ? draftRowStatus(group,account,row) : row.missingProductCode ? '待补产品代码' : row.conditionPending ? '适用条件待核' : '交易归属待核';
@@ -139,11 +145,15 @@ function accountRowList(group, item) {
     const gap = rateGapNote(row);
     const badge = {MISSING_TRANSACTION:'neutral',DATE_OUTSIDE_PERIOD:'bad',SEGMENT_RECOGNITION_ERROR:'bad',REVIEW_REQUIRED:'neutral',MATCH:'',MISMATCH:'bad',MISSING_LETTER:'orphanBadge'}[row.numericResult||row.result];
     const shown = row.transactionValue || (row.result === 'MISSING_TRANSACTION' && row.letterValue) || {};
-    return '<tr>' + productCell(account, 1) + '<td class="' + (dateDiff?'flag':'') + '">' +
-      esc(shown.effectiveDate) + '</td><td class="rateNum ' + (rateDiff?'flag':'') + '">' +
+    const when = pageTab === 'review' ? periodText(shown.effectiveDate) : (shown.effectiveDate || '');
+    const head = !merge || index === 0 ? productCell(account, merge ? rows.length : 1) : '';
+    const ops = !merge || index === 0
+      ? '<td class="rowops"' + (merge ? ' rowspan="' + rows.length + '"' : '') + '>' + actions + '</td>'
+      : '';
+    return '<tr>' + head + '<td class="' + (dateDiff?'flag':'') + '">' +
+      esc(when) + '</td><td class="rateNum ' + (rateDiff?'flag':'') + '">' +
       esc(fmt(shown.annualRatePct)) + '</td><td class="resultCell"><span' + (gap ? '' : ' title="' + esc(detail || reason) + '"') + ' class="status ' +
-      badge + '">' + status + '</span>' + (gap ? gap + reasonNote(discrepancyReasons(row, true)) : reasonNote(detail)) + '</td><td class="rowops">' +
-      (account.accountId && (!group.draftOnly || group.draftGroupId) ? actionButton('account','修改',group,account.accountId) + actionButton('delAccount','删除',group,account.accountId) : '—') + '</td></tr>';
+      badge + '">' + status + '</span>' + (gap ? gap + reasonNote(discrepancyReasons(row, true)) : reasonNote(detail)) + '</td>' + ops + '</tr>';
   });
 }
 function draftRowStatus(group,account,row) {
@@ -203,7 +213,7 @@ function renderReviewGroup(group, forced, nested) {
     return group.segments.map((segment, i) => {
       const span = group.segments.length;
       return '<tr class="fileSegment">' + (i ? '' : '<td rowspan="' + span + '">' + heading + '</td>') +
-        '<td>' + esc(segment.effectiveDate) + '</td><td class="rateNum">' + esc(fmt(segment.annualRatePct)) +
+        '<td>' + esc(periodText(segment.effectiveDate)) + '</td><td class="rateNum">' + esc(fmt(segment.annualRatePct)) +
         '</td>' + (i ? '' : '<td class="resultCell" rowspan="' + span + '">' + statusInner + '</td>') +
         (i ? '' : '<td class="rowops" rowspan="' + span + '">' + actions + '</td>') + '</tr>';
     }).join('');
@@ -230,6 +240,10 @@ function letterReady(group) {
   if (!group || group.draftOnly || group.kind === 'MISSING_LETTER' || !group.letterId) return false;
   return group.reviewStatus === 'VERIFIED' || !needsFileReview(group);
 }
+function awaitingOverviewConfirm(group) {
+  // 待确认、待复核都先留在待确认。点确认后才进入总览。
+  return !!(group && !group.draftOnly && group.letterId && group.reviewStatus === 'PENDING');
+}
 function collectBranchLetters(groups) {
   const map = new Map();
   const add = (branch, group) => {
@@ -238,8 +252,9 @@ function collectBranchLetters(groups) {
     if (!list.some(item => groupKey(item) === groupKey(group))) list.push(group);
   };
   const visit = group => {
-    // 待复核、待补全都留在总览的「查看利率函」里办理，不再单开页签
+    // 还没确认的函留在待确认里办理，总览和「查看利率函」先不列出。待补全的草稿仍可从这里打开。
     if (!group || group.kind === 'MISSING_LETTER') return;
+    if (awaitingOverviewConfirm(group)) return;
     if (group.draftOnly) {
       const placeholder = group.bank === '待确定归属' || group.bank === '识别中' || group.bank === '待补全';
       add((!group.bank || placeholder) ? '未标明支行' : group.bank, group);
@@ -432,18 +447,14 @@ function openBranchLetters(branch) {
   if (!dialog.open) dialog.showModal();
 }
 function overviewFace(group) {
-  // 仅待复核用已发布面；已复核跟现网，避免 rematch 升版本后被旧快照锁死
+  // 待确认、待复核先不进总览。已确认的函用现网内容，避免被旧快照锁住。
   if (!group || group.kind === 'MISSING_LETTER' || group.draftOnly || !group.letterId) return null;
-  if (group.reviewStatus === 'PENDING') {
-    if (group.overviewPublished) return {face: group.overviewPublished, editable: false};
-    // 尚无快照时先展示现网面，避免新函从总览消失；不可编辑
-    return {face: group, editable: false};
-  }
+  if (group.reviewStatus === 'PENDING') return null;
   if (letterReady(group)) return {face: group, editable: true};
   return null;
 }
 function guidePendingReview(message) {
-  toast(message || '已进入待复核。总览仍保持原内容，请在「利率函总览」打开该函，确认复核后再生效');
+  toast(message || '已进入待确认。点确认后进入利率函总览');
 }
 function absorbReviewGroups(letterGroups, reviewGroups) {
   const seen = new Set();
@@ -482,10 +493,10 @@ function letterLines(groups) {
         return {start: letter.effectiveDate || '', rate: fmt(letter.annualRatePct), raw: letter.annualRatePct, segmentId: row.segmentId};
       }) : segments.map(seg => ({start: seg.effectiveDate || '', rate: fmt(seg.annualRatePct), raw: seg.annualRatePct, segmentId: seg.segmentId}));
       terms.forEach(term => {
-        lines.push({branch: branch, product: account.productName || '—', account: account.bankAccount || '—',
+        lines.push({branch: branch, product: account.productCode || '—', account: account.bankAccount || '—',
           letterId: editable ? group.letterId : '', accountId: editable ? account.accountId : '',
           segmentId: editable ? term.segmentId : '', raw: term.raw,
-          period: term.start ? term.start + ' 起' : '未标明时间段', start: term.start, rate: term.rate});
+          period: periodText(term.start), start: term.start, rate: term.rate});
       });
     });
   };
@@ -532,13 +543,13 @@ function draw() {
   el('tabs').innerHTML =
     '<button data-tab="letters" class="' + (letters ? 'active' : '') + '">利率函总览</button>' +
     '<button data-tab="trade" class="' + (!letters && !review ? 'active' : '') + '">交易表核对结果</button>' +
-    '<button data-tab="review" class="' + (review ? 'active' : '') + '">待复核利率函</button>';
+    '<button data-tab="review" class="' + (review ? 'active' : '') + '">待确认利率函</button>';
   const table = document.querySelector('.ledger table');
   if (letters) {
     summaryRateLookup.clear();
     const boards = ledger.letterBoards || [];
     table.querySelector('colgroup').innerHTML = '<col><col><col><col><col class="opsCol">';
-    table.querySelector('thead').innerHTML = '<tr><th>支行 / 产品</th><th>账号</th><th>时间段</th><th>利率</th><th>操作</th></tr>';
+    table.querySelector('thead').innerHTML = '<tr><th>支行 / 产品代码</th><th>账号</th><th>时间段</th><th>年利率</th><th>操作</th></tr>';
     const size = Number(el('size').value) || 10;
     const pages = Math.max(1, Math.ceil(boards.length / size));
     if (pageNumber > pages) pageNumber = pages;
@@ -552,8 +563,8 @@ function draw() {
   }
   table.querySelector('colgroup').innerHTML = '<col class="productCol"><col><col><col class="resultCol"><col class="opsCol">';
   table.querySelector('thead').innerHTML = review
-    ? '<tr><th>支行 / 文件</th><th>生效时间</th><th>年利率</th><th>状态</th><th>操作</th></tr>'
-    : '<tr><th>支行 / 产品账户</th><th>生效时间</th><th>年利率</th><th class="resultCell">核对结果</th><th>操作</th></tr>';
+    ? '<tr><th>支行 / 产品账户</th><th>时间段</th><th>年利率</th><th>状态</th><th>操作</th></tr>'
+    : '<tr><th>产品账户</th><th>生效时间</th><th>年利率</th><th class="resultCell">核对结果</th><th>操作</th></tr>';
   const groups = review ? (ledger.reviewGroups || []) : (ledger.groups || []);
   const tradeRows = review ? null : groups.flatMap(tradeRowList);
   const size = Number(el('size').value) || 10;
@@ -566,7 +577,7 @@ function draw() {
     : tradeRows.slice(from, to)).join('') ||
     '<tr><td colspan="5" class="empty">没有符合条件的记录</td></tr>';
   el('range').textContent = review
-    ? '共 ' + groups.length + ' 份待复核利率函'
+    ? '共 ' + groups.length + ' 份待确认利率函'
     : '共 ' + ((ledger.filteredSegmentCount || 0) + (ledger.filteredMissingLetterCount || 0)) + ' 条核对明细';
   el('pager').innerHTML = pagerHtml(pages);
 }
@@ -718,7 +729,7 @@ el('rateEdit').addEventListener('close', async () => {
       json: {bank: letter.bank, accounts: accounts, segments: segments, anchors: letter.anchors || [], action: 'SAVE'}
     });
     await refresh();
-    toast('利率已更新');
+    toast('利率函总览已更新，已导入的交易表核对结果不变，后续导入交易表将按照最新的利率函核对。');
   } catch (error) {
     toast(error.message);
   }
@@ -802,7 +813,7 @@ el('confirm').addEventListener('close',async()=>{
     workbench.notifyReconciliation();
     const pendingAccount = /\/letters\/[^/]+\/accounts\//.test(item.path) && item.needsReview && item.uploadReview;
     await refresh();
-    if (pendingAccount) guidePendingReview('已删除产品户，总览仍保持原内容。请在「利率函总览」打开该函，确认复核后再生效');
+    if (pendingAccount) guidePendingReview('已删除产品户，仍在待确认。点确认后进入利率函总览');
     else toast('已删除');
   }catch(e){toast(e.message); await refresh();}
 });

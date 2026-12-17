@@ -38,10 +38,19 @@ function rate(value) {
   return whole+'.'+decimal.replace(/0+$/,'').padEnd(2,'0')+'%';
 }
 function toast(message) {
-  by('toast').textContent = message;
-  by('toast').style.display = 'block';
+  const node = by('toast');
+  node.textContent = message;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(()=>{ by('toast').style.display='none'; },3800);
+  node.style.display = 'block';
+  if (typeof node.showPopover === 'function' && !node.matches(':popover-open')) {
+    try { node.showPopover(); } catch (error) {}
+  }
+  toastTimer = setTimeout(() => {
+    node.style.display = 'none';
+    if (typeof node.hidePopover === 'function' && node.matches(':popover-open')) {
+      try { node.hidePopover(); } catch (error) {}
+    }
+  }, 3800);
 }
 function fields() { return state.tab==='daily' ? dayFields : quarterFields; }
 function query(paged=true) {

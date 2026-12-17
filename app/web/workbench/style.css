@@ -3,6 +3,7 @@
 .tools{--control-height:40px;display:flex;align-items:center;justify-content:flex-start;gap:10px;padding:15px 18px}
 .tools>nav,.tools>select,.tools>.search,.tools>label{box-sizing:border-box;height:var(--control-height);align-self:center}
 .tools>label{display:inline-flex;align-items:center;gap:6px;font-size:14px;white-space:nowrap}
+.tools>label[hidden]{display:none}
 .tools>label input{border:1px solid #dedcdf;border-radius:8px;padding:0 8px}
 .tools>nav button{display:inline-flex;align-items:center;padding-block:0}
 .tools>.search{padding-block:0}

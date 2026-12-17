@@ -622,9 +622,9 @@ class WorkbenchStore:
         if sid:
             policy=self._policy(con,sid)
             packet.update(reviewPolicy=policy,reviewRequired=policy=="MANUAL")
-            if policy=="NATIVE_TEXT":
+            if policy=="NATIVE_TEXT" and packet.get("reviewStatus")=="VERIFIED":
                 packet["reviewStatus"]="NOT_REQUIRED"
-            elif packet.get("reviewStatus") in (None,"NOT_REQUIRED"):
+            elif policy!="NATIVE_TEXT" and packet.get("reviewStatus") in (None,"NOT_REQUIRED"):
                 packet["reviewStatus"]="PENDING"
             for sub in (packet.get("groups") or []) + (packet.get("savedGroups") or []):
                 if isinstance(sub,dict) and sub.get("letterId"):
@@ -1985,7 +1985,7 @@ class WorkbenchStore:
                      int(letter.get("version") or 1), utcnow()))
 
     def _seed_overview_if_needed(self, con, before):
-        """离开总览可见态前固化改前面；尚无发布快照时也打底，避免待复核后总览无面。"""
+        """离开总览可见态前固化改前面。还没确认的函不打底，总览先不出现。"""
         if not before or not before.get("letterId"):
             return
         status = before.get("reviewStatus")
@@ -1993,6 +1993,9 @@ class WorkbenchStore:
         visible = status == "VERIFIED" or (policy == "NATIVE_TEXT" and status != "PENDING")
         if visible:
             self._publish_overview(con, before)
+            return
+        # 待确认、待复核：没有发布过就不打底，总览先不出现这封函。
+        if status == "PENDING":
             return
         if con.execute("SELECT 1 FROM wb_letter_published WHERE workspace_id=? AND letter_id=?",
                        (self.workspace, before["letterId"])).fetchone():

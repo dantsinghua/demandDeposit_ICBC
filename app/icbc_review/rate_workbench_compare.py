@@ -68,7 +68,8 @@ def _read(con, workspace, *, all_revisions=False, file_view=False, account_files
         LEFT JOIN wb_drafts d ON d.workspace_id=l.workspace_id AND d.source_id=l.source_id
         WHERE l.workspace_id=? ORDER BY e.received_at DESC,l.rowid DESC""", (workspace,))]
     for letter in letters:
-        if letter["review_policy"]=="NATIVE_TEXT":
+        # 抽出正文的函，确认后才算无需复核。没点确认前保持待确认，不进总览。
+        if letter["review_policy"]=="NATIVE_TEXT" and letter["review_status"]=="VERIFIED":
             letter["review_status"]="NOT_REQUIRED"
     accounts = defaultdict(list)
     for r in con.execute("""SELECT a.*,e.opening_bank FROM accounts a LEFT JOIN wb_account_evidence e
@@ -669,6 +670,10 @@ def _current_revisions(letters, accounts, segments, *, con=None,workspace=None):
         def source_stamp(ident):
             row = sources[ident][0]
             return _stamp(row.get('agreement_received_at', row.get('received_at')))
+        def source_released(ident):
+            return any(_released_letter(letter) for letter in sources[ident])
+        def source_native(ident):
+            return any(letter.get('review_policy')=='NATIVE_TEXT' for letter in sources[ident])
         def incoming_wins(ident, current):
             """后函先看盖章时间；没有盖章时间就用上传当天。同一天再比上传时间。不看核对结果。"""
             left_stamp, right_stamp = source_stamp(ident), source_stamp(current)
@@ -681,7 +686,12 @@ def _current_revisions(letters, accounts, segments, *, con=None,workspace=None):
             return revision_order(ident) >= revision_order(current)
         if family in newest:
             current = newest[family]
-            if incoming_wins(sid, current):
+            # 还有一封没确认：两封都留下。没确认的留在待确认，已确认的才进入总览。
+            # 两封抽出正文的函都确认后也不整封替换，账号上的利率段按各封函叠算。
+            if (not source_released(sid) or not source_released(current)
+                    or (source_native(sid) and source_native(current))):
+                pass
+            elif incoming_wins(sid, current):
                 superseded.add(current)
                 newest[family] = sid
             else:
@@ -727,7 +737,20 @@ def _current_revisions(letters, accounts, segments, *, con=None,workspace=None):
     return [l for l in letters if l['letter_id'] in active]
 
 
-def _slots(letters, accounts, segments, wanted=None, *, include_review=False):
+def _released_letter(letter):
+    """还没确认的函不参与总览叠段，也不参与交易表核对。点确认后才进入。"""
+    if not letter:
+        return True
+    if letter.get('review_status') == 'PENDING':
+        return False
+    if letter.get('review_policy')=='NATIVE_TEXT' and letter.get('review_status') not in ('VERIFIED','NOT_REQUIRED'):
+        return False
+    return True
+
+
+def _slots(letters, accounts, segments, wanted=None, *, include_review=False, include_held=False):
+    if not include_held:
+        letters = [letter for letter in letters if _released_letter(letter)]
     by_number = defaultdict(list)
     winners=defaultdict(list)
     for l in letters:
@@ -1023,7 +1046,7 @@ def _compare_values(tx, period_start, end, rate):
 
 
 def _compare_transactions(slots, transactions):
-    origins = [s for s in slots if s.get('has_origin',True)]
+    origins = [s for s in slots if s.get('has_origin',True) and _released_letter(s.get('letter'))]
     periods = _periods_on(origins, {t['effective_date'] for t in transactions})
     for tx in transactions:
         actual = tx['effective_date']
@@ -1279,6 +1302,8 @@ def _report(con, workspace, *, file_view=False):
     account_files = defaultdict(set) if file_view else None
     letters, accounts, segments, transactions, tasks = _read(con,workspace,file_view=file_view,account_files=account_files)
     by_number = _slots(letters,accounts,segments,include_review=True)
+    held_letters = [letter for letter in letters if not _released_letter(letter)]
+    held_numbers = _slots(held_letters,accounts,segments,include_review=True,include_held=True) if held_letters else {}
     superseded=set()
     for slots in by_number.values():
         documented=[s for s in slots if s['has_origin']]
@@ -1325,6 +1350,9 @@ def _report(con, workspace, *, file_view=False):
     account_count = 0
     draft_shown = set()
     slots_by_key = {slot['key']:slot for slots in by_number.values() for slot in slots}
+    for slots in held_numbers.values():
+        for slot in slots:
+            slots_by_key.setdefault(slot['key'], slot)
     pending_drops = {row[0] for row in con.execute(
         "SELECT letter_id FROM wb_letter_drops WHERE workspace_id=?", (workspace,))}
     real = []
@@ -2135,8 +2163,10 @@ def _ensure_trade_days(con, workspace, stamp):
 
 
 def _letter_ready_for_import(letter):
-    """未复核通过的函不参与导入。复核通过后，下一次导入才按这封函核对。"""
-    if letter.get('review_policy') == 'MANUAL' and letter.get('review_status') not in ('VERIFIED', 'NOT_REQUIRED'):
+    """未确认的函不参与导入。确认后，下一次导入才按这封函核对。"""
+    if letter.get('review_status') in ('VERIFIED', 'NOT_REQUIRED'):
+        return True
+    if letter.get('review_policy') in ('MANUAL', 'NATIVE_TEXT'):
         return False
     return True
 
