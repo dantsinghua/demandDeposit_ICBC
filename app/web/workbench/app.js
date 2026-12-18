@@ -63,6 +63,10 @@ function reviewLabel(group) {
   if(group.draftOnly&&group.analysisPending)return '识别中';
   if(group.pendingAssignment)return '条款待归属';
   if(group.draftOnly)return '待补全';
+  // 点确认后进入总览：扫描件、图片显示已复核，正文函显示无需复核。
+  if(group.reviewStatus==='VERIFIED' || group.reviewStatus==='NOT_REQUIRED'){
+    return needsFileReview(group)?'已复核':'无需复核';
+  }
   const issues=group.reviewIssues||[];
   if(issues.some(issue=>issue.includes('产品代码')))return '产品代码待补';
   if(issues.some(issue=>issue.includes('条件')))return '利率条件待核';
@@ -446,9 +450,6 @@ function openBranchLetters(branch) {
       head.className = 'fileHead';
       const name = document.createElement('strong');
       name.textContent = group.filename || '利率函';
-      const status = document.createElement('span');
-      status.className = 'fstatus';
-      status.textContent = reviewLabel(group);
       const meta = document.createElement('span');
       meta.className = 'fileInfo';
       const face = ((overviewFace(group) || {}).face) || group;
@@ -463,7 +464,7 @@ function openBranchLetters(branch) {
         (group.draftOnly ? '' : '<button type="button" data-act="addAccount" data-f="' + key + '">＋ 产品户</button>') +
         '<button type="button" data-act="delFile" data-f="' + key + '">' +
         '删函</button>';
-      head.append(name, status, meta, ops);
+      head.append(name, meta, ops);
       row.appendChild(head);
       body.appendChild(row);
     });
