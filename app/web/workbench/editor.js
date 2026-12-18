@@ -186,7 +186,14 @@ function documentLabel(state,location='') {
 }
 function updateReview(state,data) {
   if(typeof data?.reviewRequired==='boolean' || data?.reviewPolicy || data?.reviewStatus){
-    state.review={reviewRequired:data.reviewRequired,reviewPolicy:data.reviewPolicy,reviewStatus:data.reviewStatus};
+    const prior=state.review||{};
+    state.review={
+      reviewRequired:data.reviewRequired,
+      reviewPolicy:data.reviewPolicy,
+      reviewStatus:data.reviewStatus,
+      letterId:data.letterId||prior.letterId,
+      draftOnly:data.draftOnly??prior.draftOnly
+    };
   }
 }
 function updateDraft(state,result) {
@@ -502,8 +509,10 @@ function controls(state) {
   const release=state.mode==='file' && awaiting;
   el('formLabel').textContent=(editingAccount(state.mode)?'产品户信息':'文件设置')+(manual?'':' · 无需复核');
   el('save').textContent=awaiting?'保存':'确认';
+  el('save').classList.toggle('primary', !release);
   el('verify').hidden=!release;
   el('verify').disabled=saving||waiting||!state.ready;
+  el('verify').classList.toggle('primary', release);
   if(release)el('verify').textContent='确认';
   el('fields').inert=saving||waiting;
   el('viewer').inert=saving||waiting;

@@ -3,6 +3,14 @@ const el = id => document.getElementById(id);
 const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const encodeId = id => encodeURIComponent(id);
 const opened = new Set();
+const foldedInSearch = new Set();
+function searchText() {
+  const box = el('search');
+  return box ? box.value.trim() : '';
+}
+function rowOpen(id) {
+  return searchText() ? !foldedInSearch.has(id) : opened.has(id);
+}
 const views = ['ALL', 'DIFFERENCES', 'PENDING_REVIEW'];
 const differences = ['ALL','MATCH','MISSING_LETTER'];
 function chinaToday() {
@@ -80,9 +88,9 @@ function productCell(account,span,placeholder='—') {
     (account.otherLetterCount>0 ? '<small class="fileInfo">同一银行下，该产品和账号另有 '+esc(account.otherLetterCount)+' 份利率函</small>' : '') + '</td>';
 }
 const arrow = '<span class="symbol" aria-hidden="true"><svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M6 3.5 10.5 8 6 12.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg></span>';
-function toggleButton(id, expanded, forced, title) {
-  return '<button class="branch" aria-expanded="' + expanded + '" ' + (forced?'disabled ':'') +
-    'data-act="toggle" data-f="' + esc(id) + '">' + arrow + title + '</button>';
+function toggleButton(id, expanded, title) {
+  return '<button class="branch" aria-expanded="' + expanded + '" data-act="toggle" data-f="' + esc(id) + '">' +
+    arrow + title + '</button>';
 }
 function discrepancyReasons(row, withoutRate) {
   const reasons = [...(row.conditionCheck?.reasons || [])];
@@ -121,6 +129,26 @@ function placeReasonTip(note) {
   tip.style.top = Math.max(8, top) + 'px';
 }
 function accountRows(group, item) { return accountRowList(group, item).join(''); }
+function reviewAccountRows(group, item) {
+  const account = item.account;
+  const segments = (group.segments || []).filter(segment => segment && (segment.effectiveDate || segment.annualRatePct != null && segment.annualRatePct !== ''));
+  const lines = segments.length ? segments : [null];
+  const actions = account.accountId && (!group.draftOnly || group.draftGroupId)
+    ? actionButton('account','修改',group,account.accountId) + actionButton('delAccount','删除',group,account.accountId)
+    : '—';
+  const label = group.draftOnly
+    ? draftRowStatus(group, account, {letterValue: segments[0] || {}})
+    : reviewLabel(group);
+  const statusInner = '<span class="status" title="' + esc((group.reviewIssues || []).join('；') || label) + '">' + esc(label) + '</span>';
+  return lines.map((segment, index) => {
+    const span = lines.length;
+    const head = index === 0 ? productCell(account, span) : '';
+    const ops = index === 0 ? '<td class="rowops" rowspan="' + span + '">' + actions + '</td>' : '';
+    const status = index === 0 ? '<td class="resultCell" rowspan="' + span + '">' + statusInner + '</td>' : '';
+    return '<tr>' + head + '<td>' + esc(segment ? periodText(segment.effectiveDate) : '') + '</td><td class="rateNum">' +
+      esc(segment ? fmt(segment.annualRatePct) : '') + '</td>' + status + ops + '</tr>';
+  }).join('');
+}
 function periodText(start) {
   return start ? start + ' 起' : '未标明时间段';
 }
@@ -162,6 +190,8 @@ function draftRowStatus(group,account,row) {
   if(!account.productName||!account.bankAccount)return '待补产品户信息';
   if(group.pendingAssignment)return '条款待归属';
   if(group.draftBankMissing||!group.bank||group.bank==='待补全')return '待补落款银行';
+  const segments=group.segments||[];
+  if(segments.length>1&&segments.some(segment=>!segment?.effectiveDate||segment.annualRatePct==null||segment.annualRatePct===''))return '待补全';
   if(!row.letterValue?.effectiveDate||row.letterValue.annualRatePct==null||row.letterValue.annualRatePct==='')return '待补利率段';
   if(row.conditionPending)return '适用条件待核';
   return group.reviewRequired?'待复核':'待保存核对';
@@ -171,7 +201,7 @@ function businessGroups() {
   const groups = pageTab === 'review' ? (ledger.reviewGroups || []) : (ledger.groups || []);
   return groups.flatMap(g => [g].concat(g.fileMembers || []));
 }
-function renderReviewGroup(group, forced, nested) {
+function renderReviewGroup(group, nested) {
   const filename = esc(group.lastUploadFilename || group.filename);
   const received = group.lastUploadAt && !nested ? '<span class="fileInfo" title="最近上传时间（北京时间）">' +
     esc(new Date(group.lastUploadAt).toLocaleString('zh-CN', {timeZone:'Asia/Shanghai', month:'2-digit', day:'2-digit',
@@ -179,23 +209,23 @@ function renderReviewGroup(group, forced, nested) {
   if (!nested && group.fileMembers && group.fileMembers.length) {
     const members = [group].concat(group.fileMembers);
     const key = displayKey(group);
-    const expanded = forced || opened.has(key);
+    const expanded = rowOpen(key);
     const sameBank = members.every(g => g.bank === group.bank) && ['识别中', '待确定归属', '待补全'].indexOf(group.bank) < 0;
     const title = sameBank
       ? '<span><strong>' + esc(group.bank) + '</strong><small>' + filename + '</small></span>'
       : '<strong>' + filename + '</strong>';
     const receipts = new Set(members.map(g => g.sourceId)).size;
     const count = receipts > 1 ? receipts + ' 次上传' : members.length + ' 个分组';
-    return '<tr class="branchRow"><td colspan="5"><div class="fileHead">' + toggleButton(key, expanded, forced, title) +
+    return '<tr class="branchRow"><td colspan="5"><div class="fileHead">' + toggleButton(key, expanded, title) +
       '<span class="fileInfo">' + count + '</span>' + received + '</div></td></tr>' +
-      (expanded ? members.map(g => renderReviewGroup(g, forced, true)).join('') : '');
+      (expanded ? members.map(g => renderReviewGroup(g, true)).join('') : '');
   }
-  const expanded = nested || forced || opened.has(groupKey(group));
+  const expanded = nested || rowOpen(groupKey(group));
   const title = '<span><strong>' + esc(group.bank) + '</strong><small>' + filename + '</small></span>';
   const toggle = nested
     ? '<span class="fileInfo">' + esc(group.bank) + ' · ' + esc(group.filename) +
       (group.receivedAt ? ' · ' + esc(new Date(group.receivedAt).toLocaleString('zh-CN', {hour12:false})) : '') + '</span>'
-    : toggleButton(groupKey(group), expanded, forced, title);
+    : toggleButton(groupKey(group), expanded, title);
   const label = reviewLabel(group);
   const statusInner = '<span class="status" title="' +
     esc((group.reviewIssues || []).join('；') || label) + '">' + esc(label) + '</span>';
@@ -221,7 +251,7 @@ function renderReviewGroup(group, forced, nested) {
   return '<tr class="' + (nested ? 'fileMember' : 'branchRow') + '"><td>' + heading +
     '</td><td></td><td></td><td class="resultCell">' + statusInner + '</td><td class="rowops">' + actions + '</td></tr>' +
     (expanded
-      ? (group.accounts || []).map(item => accountRows(group, item)).join('') +
+      ? (group.accounts || []).map(item => reviewAccountRows(group, item)).join('') +
         (!group.draftOnly
           ? '<tr><td colspan="5" class="addAccount">' + actionButton('addAccount', '＋ 添加产品户', group) + '</td></tr>'
           : '')
@@ -252,14 +282,8 @@ function collectBranchLetters(groups) {
     if (!list.some(item => groupKey(item) === groupKey(group))) list.push(group);
   };
   const visit = group => {
-    // 还没确认的函留在待确认里办理，总览和「查看利率函」先不列出。待补全的草稿仍可从这里打开。
-    if (!group || group.kind === 'MISSING_LETTER') return;
-    if (awaitingOverviewConfirm(group)) return;
-    if (group.draftOnly) {
-      const placeholder = group.bank === '待确定归属' || group.bank === '识别中' || group.bank === '待补全';
-      add((!group.bank || placeholder) ? '未标明支行' : group.bank, group);
-      return;
-    }
+    // 还没确认的函、待补全的草稿都留在待确认里办理，总览和「查看利率函」先不列出。
+    if (!group || group.kind === 'MISSING_LETTER' || group.draftOnly || awaitingOverviewConfirm(group)) return;
     if (!group.letterId) return;
     if (!letterReady(group) && group.reviewStatus !== 'PENDING') return;
     const face = (overviewFace(group) || {}).face || group;
@@ -325,9 +349,9 @@ function branchBoards(lines) {
   });
 }
 const summaryRateLookup = new Map();
-function renderBranch(board, forced) {
+function renderBranch(board) {
   const key = 'branch:' + board.branch;
-  const expanded = forced || opened.has(key);
+  const expanded = rowOpen(key);
   const periods = board.periods.length ? board.periods : [{period: '—', rateItems: []}];
   const lines = [];
   periods.forEach(period => {
@@ -341,7 +365,7 @@ function renderBranch(board, forced) {
     : '';
   const summary = lines.map((line, i) => {
     const branchCell = i ? '' : '<td class="branchName" rowspan="' + lines.length + '" colspan="2">' +
-      '<div class="branchHead">' + toggleButton(key, expanded, forced, '<strong>' + esc(board.branch) + '</strong>') +
+      '<div class="branchHead">' + toggleButton(key, expanded, '<strong>' + esc(board.branch) + '</strong>') +
       lettersBtn + '</div></td>';
     const samePeriod = i > 0 && lines[i - 1].period === line.period;
     let periodCount = 0;
@@ -553,9 +577,8 @@ function draw() {
     const size = Number(el('size').value) || 10;
     const pages = Math.max(1, Math.ceil(boards.length / size));
     if (pageNumber > pages) pageNumber = pages;
-    const forced = Boolean(el('search').value.trim());
     const slice = boards.slice((pageNumber - 1) * size, pageNumber * size);
-    el('rows').innerHTML = slice.map(board => renderBranch(board, forced)).join('') ||
+    el('rows').innerHTML = slice.map(board => renderBranch(board)).join('') ||
       '<tr><td colspan="5" class="empty">没有符合条件的记录</td></tr>';
     el('range').textContent = '共 ' + boards.length + ' 个支行';
     el('pager').innerHTML = pagerHtml(pages);
@@ -570,10 +593,9 @@ function draw() {
   const size = Number(el('size').value) || 10;
   const pages = Math.max(1, Math.ceil((review ? groups.length : tradeRows.length) / size));
   if (pageNumber > pages) pageNumber = pages;
-  const forced = Boolean(el('search').value.trim());
   const from = (pageNumber - 1) * size, to = pageNumber * size;
   el('rows').innerHTML = (review
-    ? groups.slice(from, to).map(group => renderReviewGroup(group, forced))
+    ? groups.slice(from, to).map(group => renderReviewGroup(group))
     : tradeRows.slice(from, to)).join('') ||
     '<tr><td colspan="5" class="empty">没有符合条件的记录</td></tr>';
   el('range').textContent = review
@@ -651,7 +673,7 @@ el('pager').addEventListener('click',e=>{
   pageNumber=v==='prev'?Math.max(1,pageNumber-1):v==='next'?Math.min(pages,pageNumber+1):Number(v);
   draw();
 });
-el('search').addEventListener('input',()=>refresh(1));
+el('search').addEventListener('input',()=>{ foldedInSearch.clear(); refresh(1); });
 el('size').addEventListener('change',()=>{pageNumber=1;draw();});
 el('type').addEventListener('change',()=>{refresh(1);});
 el('tradeDay').addEventListener('change',()=>{refresh(1);});
@@ -784,7 +806,12 @@ async function handleLetterAction(act, id, accountId) {
 el('rows').addEventListener('click', async e=>{
   const b=e.target.closest('[data-act]'); if(!b || !ledger) return;
   const {f:id,act,a:accountId}=b.dataset;
-  if(act==='toggle'){opened.has(id)?opened.delete(id):opened.add(id);draw();return;}
+  if(act==='toggle'){
+    if (searchText()) foldedInSearch.has(id) ? foldedInSearch.delete(id) : foldedInSearch.add(id);
+    else opened.has(id) ? opened.delete(id) : opened.add(id);
+    draw();
+    return;
+  }
   if(act==='branchLetters'){
     openBranchLetters(b.dataset.b || '');
     return;

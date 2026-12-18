@@ -360,6 +360,36 @@ class WorkbenchStore:
                 con.execute("INSERT INTO meta VALUES ('native_restriction_revision','1')")
 
             self._refresh_review_generation(con)
+            if "native_kept_before_confirm_gate" not in meta:
+                self._keep_historical_native_letters(con)
+                con.execute("INSERT INTO meta VALUES ('native_kept_before_confirm_gate','1')")
+
+    def _keep_historical_native_letters(self, con):
+        """12月17日确认门槛之前已经在用、且没有待核问题的正文函，仍算无需复核，留在总览。
+
+        待复核、利率条件待核、字段待核、产品代码待补、条款还没归户的函保持待确认。
+        """
+        cutoff = "2026-12-17T02:38:19+00:00"
+        rows = con.execute("""SELECT l.letter_id,l.version FROM letters l
+            JOIN wb_review_policy p ON p.workspace_id=l.workspace_id AND p.source_id=l.source_id AND p.policy='NATIVE_TEXT'
+            JOIN wb_source_evidence e ON e.workspace_id=l.workspace_id AND e.source_id=l.source_id
+            WHERE l.workspace_id=? AND l.review_status='PENDING' AND e.received_at < ? AND e.posting_eligible=1
+            AND NOT EXISTS (SELECT 1 FROM accounts a WHERE a.workspace_id=l.workspace_id AND a.letter_id=l.letter_id
+                AND (a.product_code IS NULL OR a.product_code=''))
+            AND NOT EXISTS (SELECT 1 FROM wb_review_tasks t WHERE t.workspace_id=l.workspace_id
+                AND t.source_id=l.source_id AND t.status='OPEN')
+            AND NOT EXISTS (SELECT 1 FROM segments s
+                LEFT JOIN wb_segment_rules r ON r.workspace_id=s.workspace_id AND r.segment_id=s.segment_id
+                WHERE s.workspace_id=l.workspace_id AND s.letter_id=l.letter_id
+                AND NOT (r.condition_kind IS NULL OR r.condition_kind IN ('','base_period','unconditional')
+                    OR (r.condition_kind='nonrenewal' AND r.verified_fallback=1)))""",
+            (self.workspace, cutoff)).fetchall()
+        for lid, version in rows:
+            con.execute("UPDATE letters SET review_status='VERIFIED',version=version+1 WHERE workspace_id=? AND letter_id=?",
+                        (self.workspace, lid))
+            self.audit(con, "migration", "KEEP_HISTORICAL_NATIVE", lid,
+                       {"version": version, "reviewStatus": "PENDING"},
+                       {"version": version + 1, "reviewStatus": "VERIFIED"})
 
     def _partial_origins(self,con,sid,draft):
         con.execute("DELETE FROM wb_native_partial_groups WHERE workspace_id=? AND source_id=?",(self.workspace,sid))

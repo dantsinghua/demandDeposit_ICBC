@@ -1550,6 +1550,9 @@ def list_ledger(store, query):
         # 待复核：草稿（补全/归属/识别）+ 未确认函；已确认复核的函即使仍有字段提示也不再留在本页
         if diff in ('MISSING_LETTER','MISSING_ACCOUNT') or (view=='PENDING_REVIEW' and not g.get('draftOnly') and g['reviewStatus']!='PENDING'):
             continue
+        # 总览只返回已确认的函。还在待确认的函和待补全草稿不进这份结果。
+        if view=='OVERVIEW' and (g.get('draftOnly') or g.get('reviewStatus')=='PENDING'):
+            continue
         group_match = any(q in value.casefold() for value in (g['bank'],g['filename'],*g.pop('aliasNames',[])))
         hits = []
         for a in g['accounts']:
