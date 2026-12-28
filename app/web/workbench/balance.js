@@ -168,9 +168,7 @@ function render(data) {
   const start=(Number(data.page)-1)*Number(data.pageSize);
   const rows=data.rows.map((row,index)=>resultRow(row,start+index+1));
   by('balanceTable').querySelector('tbody').replaceChildren(...(rows.length?rows:[emptyRow('没有符合条件的记录')]));
-  const snapshot=data.snapshot;
-  const source=snapshot && state.tab!=='quarter' ? (snapshot.filename||snapshot.day) : '';
-  by('dataLabel').textContent=[...new Set([source,...(data.notices||[])].filter(Boolean))].join(' · ');
+  by('dataLabel').textContent=[...new Set((data.notices||[]).filter(Boolean))].join(' · ');
   by('dataLabel').title=by('dataLabel').textContent;
   by('summary').textContent='共 '+data.total+' 条';
   const size=Number(data.pageSize), max=Math.max(1,Math.ceil(data.total/size));
