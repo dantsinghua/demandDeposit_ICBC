@@ -100,6 +100,10 @@ function renderMetrics(values={}) {
 }
 function renderHeaders() {
   const tr=make('tr');
+  const seq=make('th','序号','balSeqColumn');
+  seq.dataset.field='seq';
+  seq.title='序号';
+  tr.append(seq);
   for (const [field,title] of fields()) {
     const th=make('th',title,field==='status'?'balStatusColumn':field==='reason'?'balReasonColumn':undefined);
     th.dataset.field=field;
@@ -125,11 +129,14 @@ function balanceRateLine(label, value, style) {
   line.append(make('small',label+' '),make('span',value));
   return line;
 }
-function resultRow(row) {
+function resultRow(row, seq) {
   const daily=state.tab==='daily';
   const tr=make('tr');
   tr.dataset.rowId=row.id;
   if(row.status==='已维护')tr.classList.add('maintained');
+  const seqCell=make('td',String(seq),'balSeqColumn');
+  seqCell.title=seqCell.textContent;
+  tr.append(seqCell);
   for(const [key] of fields()){
     if(key==='status'){
       tr.append(statusCell(row,daily));
@@ -150,7 +157,7 @@ function resultRow(row) {
 }
 function emptyRow(message) {
   const tr=make('tr'),cell=make('td',message,'balEmpty');
-  cell.colSpan=fields().length;
+  cell.colSpan=fields().length+1;
   tr.append(cell);
   return tr;
 }
@@ -158,7 +165,8 @@ function render(data) {
   renderMode();
   renderMetrics(data.stats);
   renderHeaders();
-  const rows=data.rows.map(resultRow);
+  const start=(Number(data.page)-1)*Number(data.pageSize);
+  const rows=data.rows.map((row,index)=>resultRow(row,start+index+1));
   by('balanceTable').querySelector('tbody').replaceChildren(...(rows.length?rows:[emptyRow('没有符合条件的记录')]));
   const snapshot=data.snapshot;
   const source=snapshot && state.tab!=='quarter' ? (snapshot.filename||snapshot.day) : '';

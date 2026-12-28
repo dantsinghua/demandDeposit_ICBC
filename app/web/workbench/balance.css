@@ -29,6 +29,7 @@
 }
 #balanceTable thead select{box-sizing:border-box;width:100%;min-width:0;max-width:100%}
 #balanceTable{min-width:720px}
+#balanceTable th[data-field="seq"],#balanceTable td.balSeqColumn{width:56px}
 #balanceTable th[data-field="department"]{width:12%}
 #balanceTable th[data-field="productCode"]{width:16%}
 #balanceTable th[data-field="investmentName"]{width:7em}
