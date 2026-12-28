@@ -688,7 +688,7 @@ class BalanceWorkbench:
         output=[]
         for item in items:
             row=dict(item)
-            row['status'],row['reason']=check_status(row.get('department'),row.get('productCode'),row.get('openingBank'),ledger,letter_codes,row.get('account'))
+            row['status'],row['reason']=check_status(row.get('department'),row.get('productCode'),row.get('openingBank'),ledger,letter_codes)
             output.append(row)
         return output
 

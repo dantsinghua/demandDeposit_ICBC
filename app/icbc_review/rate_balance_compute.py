@@ -100,18 +100,15 @@ def _missing_ledger_fields(row):
     return missing
 
 
-def _same_ledger_product(row,department,product,opening,account=''):
+def _same_ledger_product(row,department,product,opening):
+    """同一产品户只看部门、产品代码、开户行。银行账号不参与比对。"""
     dept,code=compact_text(department),compact_text(product)
     row_dept=compact_text(row.get('department')) or compact_text(row.get('match_department'))
     row_code=compact_text(row.get('product_code')) or compact_text(row.get('match_product_code'))
     row_open=_ledger_opening(row) or row.get('match_opening') or ''
-    row_account=compact_text(row.get('account'))
-    check_account=compact_text(account)
-    # 台账展示字段为空时，仍可按银行账号认定是同一户；部门、产品代码、开户行已经对不上时，不能只凭账号套用另一户。
     if row_code and code and row_code!=code:return False
     if row_dept and dept and row_dept!=dept:return False
     if compact_text(row_open) and opening and not opening_incomplete(opening,row_open):return False
-    if row_account and check_account and row_account==check_account:return True
     hits=0
     if row_code and code and row_code==code:hits+=1
     if row_dept and dept and row_dept==dept:hits+=1
@@ -119,24 +116,24 @@ def _same_ledger_product(row,department,product,opening,account=''):
     return hits>0
 
 
-def _missing_field_reason(department,product,opening,ledger,account=''):
+def _missing_field_reason(department,product,opening,ledger):
     found=[]
     for row in ledger:
         missing=_missing_ledger_fields(row)
-        if missing and _same_ledger_product(row,department,product,opening,account):
+        if missing and _same_ledger_product(row,department,product,opening):
             found.append(missing)
     if not found:return ''
     missing=min(found,key=len)
     return '该产品户缺乏「'+'、'.join(missing)+'」要素'
 
 
-def check_status(department,product,opening,ledger,letter_codes=None,account=''):
+def check_status(department,product,opening,ledger,letter_codes=None):
     code=compact_text(product)
     if letter_codes is not None and not (code and code in letter_codes):
         return CHECK_FAIL,CHECK_REASON
     if ledger_covers(ledger,department,product,opening):
         return CHECK_OK,''
-    missing=_missing_field_reason(department,product,opening,ledger,account)
+    missing=_missing_field_reason(department,product,opening,ledger)
     if missing:return CHECK_FAIL,missing
     return CHECK_FAIL,CHECK_REASON
 
