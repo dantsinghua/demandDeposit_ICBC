@@ -156,6 +156,9 @@ main:has(.ledger){flex:1 1 0;min-height:0;width:100%;display:grid;grid-template-
 #accountMaps{width:min(1240px,96vw);max-height:88dvh}
 #accountMaps[open]{display:flex;flex-direction:column}
 #accountMaps .accountMapsBar{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:12px 20px 0}
+#accountMaps .accountMapsBar .search input{width:320px}
+#accountMaps #accountMapsExport{box-sizing:border-box;height:40px;padding-block:0;background:#9f1834;color:#fff;border-color:#9f1834}
+#accountMaps #accountMapsExport:hover{background:#8b1530;color:#fff;border-color:#8b1530}
 #accountMapsList{margin:12px 20px;max-height:min(58vh,520px);overflow:auto;border:1px solid #e8e3e6;border-radius:8px}
 #accountMapsList table{width:100%;border-collapse:collapse;font-size:13px}
 #accountMapsList th,#accountMapsList td{text-align:left;padding:8px 10px}
