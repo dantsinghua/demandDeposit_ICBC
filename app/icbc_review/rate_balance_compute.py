@@ -4,8 +4,9 @@ from datetime import datetime, timezone, timedelta
 from decimal import Decimal
 import hashlib
 import json
+import re
 
-from .rate_domain import bank_key, display_product_name
+from .rate_domain import PUBLIC_ALIASES, bank_key, display_product_name
 from .rate_workbench_compare import _read, _slots, _candidates, _current_revisions, _project_letter_terms, _known_rule
 
 LOCAL=timezone(timedelta(hours=8))
@@ -39,6 +40,105 @@ def known_by(stamp,day):
 def number_equal(a,b):
     try:return Decimal(str(a))==Decimal(str(b))
     except ArithmeticError:return False
+
+
+CHECK_OK='已维护'
+CHECK_FAIL='未维护'
+CHECK_REASON='当天台账未维护该产品户'
+
+
+def compact_text(value):
+    return ''.join(str(value or '').split())
+
+
+_OPENING_ALIASES=tuple(sorted(
+    ((bank_key(alias),bank_key(legal)) for alias,legal in PUBLIC_ALIASES.items()),
+    key=lambda item:len(item[0]), reverse=True))
+
+
+def normalize_opening_name(value):
+    text=bank_key(value)
+    if not text:return ''
+    for alias,legal in _OPENING_ALIASES:
+        if text.startswith(legal):
+            break
+        if text.startswith(alias):
+            text=legal+text[len(alias):]
+            break
+    text=re.sub(r'(壮族自治区|回族自治区|维吾尔自治区|自治区|省|市)分行','',text)
+    text=re.sub(r'分行(?=[\u3400-\u9fff]{1,20}支行)','',text)
+    text=re.sub(r'(省|市)(?=[\u3400-\u9fff]{1,20}(?:支行|分行|营业部))','',text)
+    return text
+
+
+def opening_incomplete(left,right):
+    a,b=normalize_opening_name(left),normalize_opening_name(right)
+    if not a or not b:return False
+    return a==b or a in b or b in a
+
+
+def ledger_covers(ledger,department,product,opening):
+    dept,code=compact_text(department),compact_text(product)
+    if not dept or not code:return False
+    for row in ledger:
+        if compact_text(row.get('department'))!=dept:continue
+        if compact_text(row.get('product_code'))!=code:continue
+        if opening_incomplete(opening,row.get('opening_bank') or row.get('institution')):
+            return True
+    return False
+
+
+def _ledger_opening(row):
+    return row.get('opening_bank') or row.get('institution') or ''
+
+
+def _missing_ledger_fields(row):
+    missing=[]
+    if not compact_text(row.get('department')):missing.append('部门')
+    if not compact_text(row.get('product_code')):missing.append('产品代码')
+    if not compact_text(_ledger_opening(row)):missing.append('开户行')
+    return missing
+
+
+def _same_ledger_product(row,department,product,opening,account=''):
+    dept,code=compact_text(department),compact_text(product)
+    row_dept=compact_text(row.get('department')) or compact_text(row.get('match_department'))
+    row_code=compact_text(row.get('product_code')) or compact_text(row.get('match_product_code'))
+    row_open=_ledger_opening(row) or row.get('match_opening') or ''
+    row_account=compact_text(row.get('account'))
+    check_account=compact_text(account)
+    # 台账展示字段为空时，仍可按银行账号认定是同一户；部门、产品代码、开户行已经对不上时，不能只凭账号套用另一户。
+    if row_code and code and row_code!=code:return False
+    if row_dept and dept and row_dept!=dept:return False
+    if compact_text(row_open) and opening and not opening_incomplete(opening,row_open):return False
+    if row_account and check_account and row_account==check_account:return True
+    hits=0
+    if row_code and code and row_code==code:hits+=1
+    if row_dept and dept and row_dept==dept:hits+=1
+    if compact_text(row_open) and opening and opening_incomplete(opening,row_open):hits+=1
+    return hits>0
+
+
+def _missing_field_reason(department,product,opening,ledger,account=''):
+    found=[]
+    for row in ledger:
+        missing=_missing_ledger_fields(row)
+        if missing and _same_ledger_product(row,department,product,opening,account):
+            found.append(missing)
+    if not found:return ''
+    missing=min(found,key=len)
+    return '该产品户缺乏「'+'、'.join(missing)+'」要素'
+
+
+def check_status(department,product,opening,ledger,letter_codes=None,account=''):
+    code=compact_text(product)
+    if letter_codes is not None and not (code and code in letter_codes):
+        return CHECK_FAIL,CHECK_REASON
+    if ledger_covers(ledger,department,product,opening):
+        return CHECK_OK,''
+    missing=_missing_field_reason(department,product,opening,ledger,account)
+    if missing:return CHECK_FAIL,missing
+    return CHECK_FAIL,CHECK_REASON
 
 
 def history_view(con,ws,day,today):

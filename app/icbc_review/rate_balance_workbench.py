@@ -10,21 +10,24 @@ from pathlib import Path
 import unicodedata
 import uuid
 
-from .rate_balance_compute import LOCAL,account_index,currency_key,daily_rows,fingerprint,iso,known_by,ledger_asof,number_equal,quarter_rows
+from .rate_balance_compute import (CHECK_REASON,LOCAL,account_index,check_status,currency_key,daily_rows,fingerprint,iso,known_by,
+                                  ledger_asof,number_equal,quarter_rows)
+from .rate_balance_inputs import strip_balance_mark
 from .rate_domain import bank_key
 from .rate_operations import fetch,save,objects
 from .rate_operations_files import BranchNames
 from .rate_quarter_history import period as old_period
 from .rate_workbench_import import WorkbenchError,tabular_xlsx
-from .rate_workbench_ledger import deliver
+from .rate_workbench_ledger import deliver, latest_success_rows
 
 QFIELDS=('department','productCode','account','openingBank','rate','effectiveDate','bank')
 NOTE_FIELDS=('department','rate','effectiveDate')
 IDENTITY_FIELDS=('productCode','bank','account','openingBank')
 QHEADERS=('部门','产品代码','账号','开户行','利率%','生效时间','存款行','是否更新')
-FILTERS=('department','productCode','investmentName','bank','holder','account','openingBank','rate',
-         'effectiveDate','maintenanceDay','status','currency','balanceRate','zero','issue')
-RULE='balance-daily-quarter-20261201.1'
+FILTERS=('department','productCode','openingBank','status','reason')
+CHECK_HEADERS=('部门','产品代码','开户行','比对结果','原因')
+CHECK_FIELDS=('department','productCode','openingBank','status','reason')
+RULE='balance-daily-quarter-20261228.5'
 TARGET_TYPES={'同业存款','活期存款','同业活期存款','活期同业存款','同业存款(活期)','同业存款-活期'}
 
 
@@ -144,8 +147,13 @@ class BalanceWorkbench:
         row=con.execute(sql,(day.replace('-',''),)).fetchone()
         return fetch(con,'balance-imports',row[0]) if row else None
 
+    def _quarter_snapshot_record(self,con,day):
+        row=con.execute('SELECT id FROM quarter_balances WHERE day=?',(day.replace('-',''),)).fetchone()
+        return fetch(con,'balance-imports',row[0]) if row else None
+
     def _date_list(self,wb,op,asof):
         dates={iso(r[0]) for r in op.execute('SELECT day FROM balances')}
+        dates.update(iso(r[0]) for r in op.execute('SELECT day FROM quarter_balances'))
         dates.update(iso(r[0]) for r in wb.execute('SELECT DISTINCT business_day FROM wb_transaction_batches WHERE workspace_id=?',(self.ws,)))
         for row in wb.execute("SELECT DISTINCT e.received_at FROM wb_source_evidence e LEFT JOIN wb_discarded_sources d "
                               "ON d.source_id=e.source_id WHERE e.workspace_id=? AND d.source_id IS NULL AND e.received_at IS NOT NULL",(self.ws,)):
@@ -153,41 +161,74 @@ class BalanceWorkbench:
             except (TypeError,ValueError,RuntimeError):continue
         return sorted(x for x in dates if x and x<=asof)
 
-    def import_balance(self,filename,data,*,received_at,actor,key):
+    def validate_balance(self,filename,data):
+        from .rate_balance_inputs import parse_balance
+        filename=small_text(Path(filename).name,'文件名',250)
+        parsed=parse_balance(data,filename)
+        if not parsed:error('没有可采用的余额源行')
+        return dict(filename=filename,rowCount=len(parsed),valid=True)
+
+    def validate_history(self,filename,data):
+        from .rate_balance_inputs import parse_history
+        filename=small_text(Path(filename).name,'文件名',250)
+        parsed=parse_history(data,filename)
+        if not parsed:error('历史文件没有有效行')
+        return dict(filename=filename,rowCount=len(parsed),valid=True)
+
+    def import_balance(self,filename,data,*,received_at,actor,key,day=None,quarter=False):
         from .rate_balance_inputs import parse_balance
         received=nstamp(received_at)
-        day=received.date().isoformat()
+        today=received.date().isoformat()
+        day=natural(day) if quarter else today
+        if quarter and day>today:error('核对日不能晚于今日')
         filename=small_text(Path(filename).name,'文件名',250)
         sha=hashlib.sha256(data).hexdigest()
         # Validate the complete input before a snapshot pointer can be replaced.
         parsed=parse_balance(data,filename)
         if not parsed:error('没有可采用的余额源行')
         with self.operations.connection(True) as op:
+            return self._idempotent(op,'import-quarter-balance' if quarter else 'import-balance',key,[day,filename,sha],
+                                    lambda:self._commit_balance(op,day,filename,data,sha,parsed,received,actor,quarter))
+
+    def _commit_balance(self,op,day,filename,data,sha,parsed,received,actor,quarter):
+        table='quarter_balances' if quarter else 'balances'
+        prior=self._quarter_snapshot_record(op,day) if quarter else self._snapshot_record(op,day)
+        ident=uuid.uuid4().hex;items=[]
+        for r in parsed:
+            name=r['investmentName'];explicit_bank=r.get('bankRaw') or ''
+            if explicit_bank:
+                bk=self._canon(explicit_bank)
+            else:
+                mapped=maybe(op,'balance-v2-bank-name',fingerprint([self.ws,bank_key(name)]))
+                bk=mapped['bank'] if mapped else self._canon(name)
+            typ=r.get('investmentType') or '';amt=r.get('amount') or ''
+            state=('zero' if zero_amount(amt) else 'positive') if target_type(typ) else 'out_of_scope'
+            items.append(dict(status=state,issues=[],sheet=r['sheet'],source_row=r['sourceRow'],
+                              product_code=strip_balance_mark(r['productCode']).strip(),
+                              department=strip_balance_mark(r.get('department','')).strip(),
+                              investment_name=name,investment_type=typ,branch=bk,
+                              source_bank=strip_balance_mark(explicit_bank).strip(),source_account=r.get('account',''),
+                              currency=r['currency'],amount=amt,rate=r.get('balanceRate',''),accrued_interest=r.get('accruedInterest','')))
+        stamp=self._time();version=int(prior.get('sequence',0))+1 if prior else 1
+        self._original(op,data,sha)
+        obj=dict(id=ident,filename=filename,sha256=sha,workspace=self.ws,generation=RULE,business_date=day.replace('-',''),
+                 created_at=received.isoformat(),committed_at=stamp,confirmed_by=actor,status='committed',version=2,sequence=version,
+                 previous_id=prior['id'] if prior else None,counts=dict(total=len(items)),items=items,quarter=quarter)
+        save(op,'balance-imports',obj)
+        op.execute('INSERT INTO '+table+' VALUES (?,?) ON CONFLICT(day) DO UPDATE SET id=excluded.id',(obj['business_date'],ident))
+        return dict(id=ident,version=version,sequence=version,day=day,filename=filename,rowCount=len(items))
+
+    def delete_quarter_balance(self,day,*,actor,key):
+        day=natural(day)
+        today=nstamp(self.clock()).date().isoformat()
+        if day>today:error('核对日不能晚于今日')
+        with self.operations.connection(True) as op:
             def write():
-                prior=self._snapshot_record(op,day)
-                ident=uuid.uuid4().hex;items=[]
-                for r in parsed:
-                    name=r['investmentName'];explicit_bank=r.get('bankRaw') or ''
-                    if explicit_bank:
-                        bk=self._canon(explicit_bank)
-                    else:
-                        mapped=maybe(op,'balance-v2-bank-name',fingerprint([self.ws,bank_key(name)]))
-                        bk=mapped['bank'] if mapped else self._canon(name)
-                    typ=r.get('investmentType') or '';amt=r['amount']
-                    state=('zero' if zero_amount(amt) else 'positive') if target_type(typ) else 'out_of_scope'
-                    items.append(dict(status=state,issues=[],sheet=r['sheet'],source_row=r['sourceRow'],product_code=r['productCode'],
-                                      department=r.get('department',''),investment_name=name,investment_type=typ,branch=bk,
-                                      source_bank=explicit_bank,source_account=r.get('account',''),
-                                      currency=r['currency'],amount=amt,rate=r.get('balanceRate',''),accrued_interest=r.get('accruedInterest','')))
-                stamp=self._time();version=int(prior.get('sequence',0))+1 if prior else 1
-                self._original(op,data,sha)
-                obj=dict(id=ident,filename=filename,sha256=sha,workspace=self.ws,generation=RULE,business_date=day.replace('-',''),
-                         created_at=received.isoformat(),committed_at=stamp,confirmed_by=actor,status='committed',version=2,sequence=version,
-                         previous_id=prior['id'] if prior else None,counts=dict(total=len(items)),items=items)
-                save(op,'balance-imports',obj)
-                op.execute('INSERT INTO balances VALUES (?,?) ON CONFLICT(day) DO UPDATE SET id=excluded.id',(obj['business_date'],ident))
-                return dict(id=ident,version=version,sequence=version,day=day,filename=filename,rowCount=len(items))
-            return self._idempotent(op,'import-balance',key,[day,filename,sha],write)
+                prior=self._quarter_snapshot_record(op,day)
+                if not prior:error('当天没有可删除的余额表数据',404,'NOT_FOUND')
+                op.execute('DELETE FROM quarter_balances WHERE day=?',(day.replace('-',''),))
+                return dict(day=day,filename=prior['filename'],deleted=True,actor=actor)
+            return self._idempotent(op,'delete-quarter-balance',key,[day],write)
 
     def _old_types(self,op,snapshot):
         # The first release filled a missing type with 同业存款. Recover the real value
@@ -213,7 +254,7 @@ class BalanceWorkbench:
         rows=[];offices=defaultdict(set)
         recovered=self._old_types(op,snapshot)
         for seq,r in enumerate(snapshot.get('items',[]),1):
-            raw=r.get('raw') or {};product=r.get('product_code','');dept=(r.get('department') or '').strip()
+            raw=r.get('raw') or {};product=strip_balance_mark(r.get('product_code','')).strip();dept=strip_balance_mark(r.get('department') or '').strip()
             if dept and product:offices[product].add(dept)
             name=r.get('investment_name') or raw.get('投资品名称') or r.get('branch','')
             row_no=r.get('source_row') or seq;sheet=r.get('sheet','')
@@ -262,6 +303,8 @@ class BalanceWorkbench:
             if cutoff not in heads:
                 heads[cutoff]=maybe(op,'balance-v2-history-head',self._history_head_key(period,cutoff))
             head=heads[cutoff]
+            if head and head.get('deleted'):
+                continue
             is_head=bool(head and head['importId']==rec['id'])
             if for_write and head and not is_head:continue
             committed=None
@@ -297,37 +340,17 @@ class BalanceWorkbench:
         from .rate_balance_inputs import parse_history
         day=natural(day);asof=natural(asof or day);period=period_for(asof)
         if not period['start']<=day<=min(period['asOf'],period['settlement']) or day not in self._date_list(wb,op,asof):
-            error('截止日须为所选季度内已有导入资料且不晚于核对日的日期')
+            error('日期须为所选季度内已有导入资料且不晚于核对日的日期')
         rows=parse_history(data,filename)
         if not rows:error('历史文件没有有效行')
-        accts=account_index(wb,self.ws,asof,nstamp(self.clock()).date().isoformat(),day,self._canon)
-        by_num=defaultdict(list)
-        for key,a in accts.items():by_num[key[2]].append((key,a))
-        prior=self._history_records(op,period,for_write=True);seen={}
-        for record in prior:
-            for old in record.get('items',[]):
-                sc=old.get('scope',{})
-                if old.get('status') in ('ready','duplicate'):
-                    seen[(sc.get('product_code'),self._canon(sc.get('branch') or sc.get('institution','')),sc.get('account'),iso(old.get('effective_date')))]=old.get('rate')
-        items=[];invalid=conflicts=duplicates=0
+        items=[]
         for r in rows:
-            candidates=by_num.get(r['account'],[]);scope={};state='ready';reason=''
-            if not period['start']<=r['effectiveDate']<=day:
-                state,reason='invalid','生效日不在所选季度至补录截止日内'
-            elif len(candidates)!=1:
-                state,reason='invalid','账号未能唯一定位至产品及具体存款行'
-            else:
-                (p,b,n),a=candidates[0];sig=(p,b,n,r['effectiveDate'])
-                scope=dict(id=fingerprint([p,b,n]),product_code=p,bank_id=bank_key(b),branch=b,institution=b,
-                           account=n,holder=a['holder'],opening_bank=a['openingBank'],currency='')
-                if r.get('conflict') or (sig in seen and Decimal(seen[sig])!=Decimal(r['rate'])):
-                    state,reason='conflict','同一账户同一生效日存在不同利率'
-                elif sig in seen or r.get('duplicate'):state='duplicate'
-                seen[sig]=r['rate']
-            invalid+=state=='invalid';conflicts+=state=='conflict';duplicates+=state=='duplicate'
-            items.append(dict(sheet=r.get('sheet',''),source_row=r['sourceRow'],party_type=r.get('relatedPartyType',''),account=r['account'],
-                              effective_date=r['effectiveDate'].replace('-',''),rate=r['rate'],scope=scope,status=state,issues=[reason] if reason else []))
-        return period,items,dict(invalid=invalid,conflicts=conflicts,duplicates=duplicates)
+            items.append(dict(sheet=r.get('sheet',''),source_row=r['sourceRow'],
+                              department=strip_balance_mark(r['department']).strip(),
+                              product_code=strip_balance_mark(r['productCode']).strip(),
+                              opening_bank=strip_balance_mark(r['openingBank']).strip(),
+                              status='ready',issues=[]))
+        return period,items,dict(invalid=0,conflicts=0,duplicates=0)
 
     def _history_save(self,wb,op,day,asof,filename,data,actor,confirmed):
         period,items,counts=self._history(wb,op,day,asof,filename,data)
@@ -360,6 +383,49 @@ class BalanceWorkbench:
             return self._idempotent(op,'import-history',key,[day,asof,filename,sha],
                     lambda:self._history_save(wb,op,day,asof,filename,data,actor,True))
 
+    def import_quarter_pair(self,day,balance_name,balance_data,history_name,history_data,*,received_at,actor,key,as_of=None):
+        from .rate_balance_inputs import parse_balance, parse_history
+        received=nstamp(received_at)
+        today=received.date().isoformat()
+        day=natural(day);asof=natural(as_of or day)
+        if day>today:error('核对日不能晚于今日')
+        balance_name=small_text(Path(balance_name).name,'文件名',250)
+        history_name=small_text(Path(history_name).name,'文件名',250)
+        try:
+            parsed=parse_balance(balance_data,balance_name)
+            if not parsed:error('没有可采用的余额源行')
+        except WorkbenchError as exc:
+            error('【余额表数据】'+exc.message,exc.status,exc.code,exc.details)
+        try:
+            history_rows=parse_history(history_data,history_name)
+            if not history_rows:error('历史文件没有有效行')
+        except WorkbenchError as exc:
+            error('【历史复核表】'+exc.message,exc.status,exc.code,exc.details)
+        balance_sha=hashlib.sha256(balance_data).hexdigest()
+        history_sha=hashlib.sha256(history_data).hexdigest()
+        with self._snapshot() as (wb,op):
+            def write():
+                balance=self._commit_balance(op,day,balance_name,balance_data,balance_sha,parsed,received,actor,True)
+                try:
+                    history=self._history_save(wb,op,day,asof,history_name,history_data,actor,True)
+                except WorkbenchError as exc:
+                    error('【历史复核表】'+exc.message,exc.status,exc.code,exc.details)
+                return dict(balance=balance,history=history)
+            return self._idempotent(op,'import-quarter-pair',key,[day,asof,balance_name,balance_sha,history_name,history_sha],write)
+
+    def delete_history(self,day,*,actor,key,as_of=None):
+        day=natural(day);asof=natural(as_of or day)
+        with self._snapshot() as (wb,op):
+            def write():
+                period=period_for(asof)
+                prior=self._history_head(op,period,day)
+                if not prior:error('当天没有可删除的历史复核表',404,'NOT_FOUND')
+                save(op,'balance-v2-history-head',dict(id=self._history_head_key(period,day),workspace=self.ws,
+                     year=period['year'],quarter=period['quarter'],cutoffDate=day,importId=None,sequence=prior.get('sequence',1),
+                     previousId=prior['id'],deleted=True,at=self._time(),actor=actor))
+                return dict(day=day,filename=prior['filename'],deleted=True)
+            return self._idempotent(op,'delete-history',key,[day,asof],write)
+
     def preview_history(self,day,filename,data,*,actor,key,as_of=None):
         day=natural(day);asof=natural(as_of or day);sha=hashlib.sha256(data).hexdigest()
         with self._snapshot() as (wb,op):
@@ -379,8 +445,9 @@ class BalanceWorkbench:
                 if counts['invalid'] or counts['conflicts']:error('历史归属或利率已变化，请重新预览',409,'HISTORY_CONFLICT')
                 prior=self._history_head(op,period,day)
                 if current.get('previous_id')!=(prior['id'] if prior else None):
-                    error('同截止日历史批次已由其他操作替换，请重新预览',409,'STALE_VERSION')
-                if [x['scope'] for x in items]!=[x['scope'] for x in current['items']]:error('历史账户归属已变化，请重新预览',409,'HISTORY_CONFLICT')
+                    error('同日期历史批次已由其他操作替换，请重新预览',409,'STALE_VERSION')
+                if [(x.get('department'),x.get('product_code'),x.get('opening_bank')) for x in items]!=[(x.get('department'),x.get('product_code'),x.get('opening_bank')) for x in current['items']]:
+                    error('历史复核记录已变化，请重新预览',409,'HISTORY_CONFLICT')
                 current.update(status='committed',version=2,committed_at=self._time(),confirmed_by=actor,items=items,**counts)
                 current['sequence']=int((prior or {}).get('sequence',1 if prior else 0))+1
                 save(op,'history-imports',current)
@@ -554,45 +621,105 @@ class BalanceWorkbench:
                        letterVersion=None,segmentId='')
             row['issue']='；'.join(filter(None,(row['issue'],'标注的利率或生效时间与计算结果不同，缺少对应维护凭证')))
 
+    def _letter_product_codes(self,wb):
+        return {(row[0] or '').strip() for row in wb.execute(
+            """SELECT DISTINCT a.product_code FROM accounts a
+               JOIN letters l ON l.letter_id=a.letter_id AND l.workspace_id=a.workspace_id
+               WHERE a.workspace_id=? AND l.review_status='VERIFIED'""",(self.ws,))
+                if (row[0] or '').strip()}
+
+    def _maintained_ledger(self,day=None):
+        rows=latest_success_rows(self.store,self.operations)
+        day_key=(day or '').replace('-','')
+        if not day_key:
+            return rows
+        return [row for row in rows if str(row.get('business_date') or '').replace('-','')==day_key]
+
+    def _balance_check_rows(self,snapshot,daily=False):
+        rows=[]
+        if not snapshot:return rows
+        for seq,item in enumerate(snapshot.get('items',[]),1):
+            department=strip_balance_mark(item.get('department') or '').strip()
+            product=strip_balance_mark(item.get('product_code') or '').strip()
+            opening=strip_balance_mark(item.get('investment_name') or '').strip()
+            ident=fingerprint([self.ws,snapshot['id'],item.get('sheet',''),item.get('source_row') or seq,seq])
+            rows.append(dict(id=ident,version=1,department=department,productCode=product,openingBank=opening,
+                             account=strip_balance_mark(item.get('source_account') or item.get('account') or '').strip(),
+                             status='',issue='',source='balance',sourceRow=item.get('source_row') or seq))
+        return rows
+
+    def _history_check_rows(self,history):
+        rows=[]
+        for record in history:
+            for seq,line in enumerate(record.get('items',[]),1):
+                department=strip_balance_mark(line.get('department') or '').strip()
+                product=strip_balance_mark(line.get('product_code') or '').strip()
+                opening=strip_balance_mark(line.get('opening_bank') or '').strip()
+                ident=fingerprint(['history',record['id'],line.get('source_row') or seq,seq])
+                rows.append(dict(id=ident,version=1,department=department,productCode=product,openingBank=opening,
+                                 account=strip_balance_mark(line.get('account') or line.get('source_account') or '').strip(),
+                                 status='',issue='',source='history',sourceRow=line.get('source_row') or seq))
+        return rows
+
+    def _ledger_match_rows(self,wb,ledger):
+        maps={item['bankAccount']: item for item in self.store.account_maps()['items']}
+        letters={}
+        if wb.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='accounts'").fetchone():
+            for row in wb.execute("""SELECT a.bank_account,a.product_code,a.product_name,l.bank
+                                     FROM accounts a JOIN letters l ON l.letter_id=a.letter_id
+                                     WHERE l.workspace_id=? AND l.review_status='VERIFIED'""",(self.ws,)):
+                number=(row['bank_account'] or '').strip()
+                if number and number not in letters:
+                    letters[number]=row
+        enriched=[]
+        for row in ledger:
+            item=dict(row)
+            account=(item.get('account') or '').strip()
+            mapped=maps.get(account) or {}
+            letter=letters.get(account) or {}
+            item['match_department']=(item.get('department') or mapped.get('department') or '').strip()
+            item['match_product_code']=(item.get('product_code') or mapped.get('productCode') or (letter['product_code'] if letter else '') or '').strip()
+            item['match_opening']=(item.get('opening_bank') or item.get('institution') or mapped.get('branch') or (letter['bank'] if letter else '') or '').strip()
+            enriched.append(item)
+        return enriched
+
+    def _check_rows(self,wb,items,ledger,letter_codes):
+        ledger=self._ledger_match_rows(wb,ledger)
+        output=[]
+        for item in items:
+            row=dict(item)
+            row['status'],row['reason']=check_status(row.get('department'),row.get('productCode'),row.get('openingBank'),ledger,letter_codes,row.get('account'))
+            output.append(row)
+        return output
+
     def _view(self,wb,op,day,tab):
         today=nstamp(self.clock()).date().isoformat()
         if day and day>today:error('核对日不能晚于今日')
-        snap=self._snapshot_record(op,day or today,latest=not day or tab=='quarter')
-        if day is None:
-            day=iso(snap['business_date']) if tab=='daily' and snap else today
-        period=period_for(day)
-        records,depts=self._balance_rows(op,snap)
-        notices=[]
-        if not snap:notices.append('核对日暂无已采用余额快照' if tab=='daily' else '余额来源不完整：截至所选日期暂无已采用快照')
-        elif tab=='quarter' and iso(snap['business_date'])!=day:notices.append('本次采用 '+iso(snap['business_date'])+' 的最近余额快照')
-        tar=period['settlement'] if tab=='quarter' else day
-        # A later received letter can verify the rate applicable on an earlier balance day.
-        evidence_day=today if tab=='daily' else day
-        accts=account_index(wb,self.ws,evidence_day,today,tar,self._canon)
-        self._overlays(wb,op,accts,day)
-        ledger=ledger_asof(op,wb,self.ws,day,self._canon)
-        history=self._history_records(op,period) if tab=='quarter' else []
-        if tab=='daily':
-            rows=daily_rows(records,accts,ledger,day)
+        if tab=='quarter':
+            if day is None:day=today
+            snap=self._quarter_snapshot_record(op,day)
         else:
-            rows=quarter_rows(records,accts,ledger,history,period,depts)
-            if period['preview']:notices.append('季度预览截至 '+day+'；按已知条款检查 '+tar+' 的适用利率')
-            notes=self._quarter_note_index(op,period,rows)
+            snap=self._snapshot_record(op,day or today,latest=not day)
+            if day is None:
+                day=iso(snap['business_date']) if snap else today
+        period=period_for(day)
+        notices=[]
+        history=[]
+        if tab=='quarter':
+            lookup=dict(period,asOf=today)
+            history=[record for record in self._history_records(op,lookup) if iso(record.get('cutoff_date'))==day]
+        items=self._balance_check_rows(snap,daily=tab=='daily')
+        if tab=='quarter':
+            items.extend(self._history_check_rows(history))
+        ledger=self._maintained_ledger(day if tab=='daily' else None)
+        rows=self._check_rows(wb,items,ledger,None)
+        if tab=='quarter':
             for row in rows:
-                row.pop('_legacyNoteIds',None)
-                note=notes.get(row['id'])
-                row['computed']={k:row[k] for k in (*QFIELDS,'status','receiptId','maintenanceDay',
-                                                      'sourceId','letterId','letterVersion','segmentId')}
-                material=fingerprint([day,tar,(snap or {}).get('id'),row])
-                row['annotation']=note
-                if note:self._apply_note(row,note)
-                row['version']=int(fingerprint([material,(note or {}).get('revision',''),(note or {}).get('fields',{})])[:13],16)+1
-        if tab=='quarter' and day<today and any(r['issue'] and not r.get('receiptId') for r in rows):
-            notices.append('历史依据不足的明细已标出，不以事后形成的成功凭证倒推')
+                if row.get('status')=='未维护' and row.get('reason')==CHECK_REASON:
+                    row['reason']='成功台账未维护该产品户'
         summary=None if not snap else dict(id=snap['id'],filename=snap['filename'],day=iso(snap['business_date']),
                                           version=snap.get('sequence',snap.get('version',1)))
-        evidence=[(r['id'],r['version'],r['status'],r['issue'],r.get('sourceId'),r.get('letterVersion'),r.get('receiptId'),
-                   r.get('rate'),r.get('effectiveDate'),r.get('scopeReceiptIds'),r.get('historyIds')) for r in rows]
+        evidence=[(r['id'],r['version'],r['status'],r.get('reason'),r.get('department'),r.get('productCode'),r.get('openingBank'),r.get('source')) for r in rows]
         ident=fingerprint([self.ws,RULE,day,tab,summary,evidence])
         if not maybe(op,'balance-v2-run',ident):
             # Immutable snapshots allow a later inspection without recomputing history.
@@ -604,11 +731,10 @@ class BalanceWorkbench:
 
     @staticmethod
     def _stats(rows,tab):
-        known={ (r['productCode'],r.get('computed',r).get('bank',r['bank']),r.get('computed',r).get('account',r['account']),r['currency'])
-                for r in rows if r.get('computed',r).get('account',r['account'])}
-        return dict(total=len(rows),maintained=sum(r['status']=='已维护' for r in rows),unmaintained=sum(r['status']=='未维护' for r in rows),
-                    zero=sum(r.get('zero',False) for r in rows),updated=sum(r['status']=='已更新' for r in rows),
-                    notUpdated=sum(r['status']=='未更新' for r in rows),pending=sum(r['status']=='待核' for r in rows),accounts=len(known))
+        maintained=sum(r['status']=='已维护' for r in rows)
+        unmaintained=sum(r['status']=='未维护' for r in rows)
+        return dict(total=len(rows),maintained=maintained,unmaintained=unmaintained,
+                    zero=0,updated=maintained,notUpdated=unmaintained,pending=0,accounts=len(rows))
 
     @staticmethod
     def _filter(rows,query):
@@ -640,7 +766,10 @@ class BalanceWorkbench:
             rows,doc=self._view(wb,op,day,tab)
             selected,options=self._filter(rows,query);total=len(selected)
             page=min(page,max(1,(total+size-1)//size))
-            histories=self._history_records(op,doc['period'])
+            history_period=doc['period']
+            if tab=='quarter':
+                history_period=dict(doc['period'],asOf=nstamp(self.clock()).date().isoformat())
+            histories=self._history_records(op,history_period)
             files=[dict(id=h['id'],filename=h['filename'],cutoffDate=iso(h['cutoff_date']),count=len(h.get('items',[])),
                         version=h['version'],sequence=h.get('sequence',1),previousId=h.get('previous_id'),status=h['status']) for h in histories]
             pending=wb.execute('SELECT 1 FROM wb_drafts WHERE workspace_id=? AND pending=1 LIMIT 1',(self.ws,)).fetchone() is not None
@@ -689,9 +818,10 @@ class BalanceWorkbench:
                 return dict(id=item_id,revision=revision)
             return self._idempotent(op,'quarter-note',key,[day,item_id,fields,reason,version],write)
 
-    def export(self,day,query=None):
+    def export(self,day,query=None,tab='quarter'):
         day=natural(day)
+        if tab not in ('daily','quarter'):error('核对页签无效')
         with self._snapshot() as (wb,op):
-            rows,_=self._view(wb,op,day,'quarter')
+            rows,_=self._view(wb,op,day,tab)
             filtered,_=self._filter(rows,query or {})
-            return tabular_xlsx(QHEADERS,(tuple(r.get(k,'') for k in (*QFIELDS,'status')) for r in filtered))
+            return tabular_xlsx(CHECK_HEADERS,(tuple(r.get(k,'') for k in CHECK_FIELDS) for r in filtered))

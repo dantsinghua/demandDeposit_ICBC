@@ -217,6 +217,7 @@ class RateOperations:
                 con.execute('CREATE TABLE postings(source TEXT,batch TEXT,row_key TEXT,slot TEXT,rate TEXT,stamp TEXT,value TEXT NOT NULL,PRIMARY KEY(source,batch,row_key))')
                 con.execute('CREATE INDEX ledger_slot ON postings(slot,rate)')
                 con.execute('PRAGMA user_version=1')
+            con.execute('CREATE TABLE IF NOT EXISTS quarter_balances(day TEXT PRIMARY KEY,id TEXT NOT NULL)')
 
     @contextmanager
     def connection(self, write=False):

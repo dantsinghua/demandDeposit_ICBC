@@ -6,7 +6,6 @@ import posixpath
 import re
 import unicodedata
 import zlib
-from collections import defaultdict
 from datetime import date
 from decimal import Decimal, InvalidOperation, ROUND_HALF_EVEN, localcontext
 from zipfile import BadZipFile, ZipFile
@@ -15,22 +14,37 @@ from .rate_excel_styles import (check_numeric, check_text_display, numeric_ident
                                xlsx_styles, xlsx_style_defaults, xlsx_cell_format, xlsx_formula)
 from .rate_files import (MAX_BYTES, MAX_CELLS, MAX_EXPANDED, MAX_ROWS, REL, XlsReaderUnavailable, _column, excel_business_day,
                          _local, _xml, workbench_xls_table)
-from .rate_workbench_import import HEADERS as HISTORY_HEADERS, WorkbenchError, decimal_string
+from .rate_workbench_import import WorkbenchError, decimal_string
 
 
 BALANCE_FIELDS = {
     'department': ('组合所属处室','所属处室','部门'),
-    'productCode': ('投资组合代码','投资组合编码','投资代码','产品代码','组合代码'),
-    'investmentName': ('投资品名称','投资品种名称'),
+    'productCode': ('投资组合代码','投资组合编码','投资代码','产品代码','组合代码','产品账号'),
+    'investmentName': ('投资品名称','投资品种名称','开户行'),
     'amount': ('投资品余额(元)','投资品余额','余额','余额(元)','期末余额','期末余额(元)'),
     'balanceRate': ('投资品利率(%)','投资品利率','余额表利率','余额利率','余额利率(%)','利率','利率(%)'),
-    'bankRaw': ('存款行','存款银行','存款支行'),
+    'bankRaw': ('存款银行','存款支行'),
     'account': ('银行账号','账号','银行账户账号','存款账号'),
     'currency': ('币种','货币','货币代码'),
     'investmentType': ('投资品类型','投资品种类型'),
     'accruedInterest': ('应计利息余额(元)','应计利息余额','应计利息(元)'),
 }
-REQUIRED = ('department','productCode','investmentName','amount')
+REQUIRED = ('department','productCode','investmentName')
+HISTORY_FIELDS = {
+    'department': BALANCE_FIELDS['department'],
+    'productCode': BALANCE_FIELDS['productCode'],
+    'openingBank': ('开户行','投资品名称','投资品种名称'),
+}
+HISTORY_REQUIRED = {
+    'department': '部门或组合所属处室',
+    'productCode': '产品代码或投资组合代码',
+    'openingBank': '开户行或投资品名称',
+}
+HISTORY_PREFERRED = {
+    'department': '部门',
+    'productCode': '产品代码',
+    'openingBank': '开户行',
+}
 EMPTY = ('','text','',0)
 NUMBER = re.compile(r'[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[Ee][+-]?[0-9]{1,2})?')
 THOUSANDS = re.compile(r'[+-]?[0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]+)?')
@@ -44,6 +58,10 @@ def bad(code, reason, row=None, field=None):
 
 def heading(value):
     return ''.join(unicodedata.normalize('NFKC',value).split()).casefold()
+
+
+def strip_balance_mark(value):
+    return str(value or '').replace("'",'').replace('＇','')
 
 
 def _open_workbook(raw):
@@ -241,32 +259,46 @@ def _day(cell,line,epoch):
 
 def parse_balance(raw,filename):
     sheet,epoch,headers,records=_tables(raw,filename,balance=True)
-    csv_input=filename.lower().endswith('.csv')
     aliases={heading(name):field for field,names in BALANCE_FIELDS.items() for name in names}
+    preferred_investment={heading(name) for name in ('投资品名称','投资品种名称')}
+    opening_header=heading('开户行')
     cols={}
+    preferred_at=None
+    opening_at=None
     for i,col in enumerate(headers):
-        field=aliases.get(heading(col))
+        key=heading(col)
+        if key in preferred_investment:
+            if preferred_at is not None:bad('INVALID_HEADER','同一业务列有多个表头',1,col)
+            preferred_at=i
+            continue
+        if key==opening_header:
+            if opening_at is not None:bad('INVALID_HEADER','同一业务列有多个表头',1,col)
+            opening_at=i
+            continue
+        field=aliases.get(key)
         if field:
             if field in cols:bad('INVALID_HEADER','同一业务列有多个表头',1,col)
             cols[field]=i
+    # 核对只看投资品名称或开户行。两列同时存在时仍按投资品名称读取；存款行不参与读表。
+    if preferred_at is not None:cols['investmentName']=preferred_at
+    elif opening_at is not None:cols['investmentName']=opening_at
     for field in REQUIRED:
-        if field not in cols:bad('INVALID_HEADER','缺少必需列',1,BALANCE_FIELDS[field][0])
+        if field not in cols:
+            bad('INVALID_HEADER','缺少必需列',1,'开户行或投资品名称' if field=='investmentName' else BALANCE_FIELDS[field][0])
     output=[]
     for n,cells in records:
         item=dict(sourceRow=n,sheet=sheet)
         for field in BALANCE_FIELDS:
             if field not in cols:item[field]='';continue
             i=cols[field];cell=cells[i];col=headers[i]
-            if csv_input:
-                # Some accounting exports serialize Excel's text marker itself.
-                # Remove exactly one marker. A lone marker still fails a required field.
-                text=cell[0].strip()
-                if text.startswith("'"):
-                    cell=(text[1:],*cell[1:])
+            cell=(strip_balance_mark(cell[0]),*cell[1:])
             if field in ('amount','balanceRate','accruedInterest'):
-                item[field]=_num(cell,n,col,optional=field!='amount',rate=field=='balanceRate')
+                item[field]=_num(cell,n,col,optional=True,rate=field=='balanceRate')
             else:
                 item[field]=_text(cell,n,col,required=field in REQUIRED)
+                item[field]=strip_balance_mark(item[field]).strip()
+                if field in REQUIRED and not item[field]:
+                    bad('INVALID_ROW','必填字段为空',n,col)
         output.append(item)
     if not output:bad('NO_VALID_ROWS','余额表没有有效数据行')
     return output
@@ -274,17 +306,35 @@ def parse_balance(raw,filename):
 
 def parse_history(raw,filename):
     sheet,epoch,headers,records=_tables(raw,filename)
-    if tuple(headers)!=HISTORY_HEADERS:bad('INVALID_HEADER','历史表须依序使用关联方类型、账号、利率、生效时间四列',1)
-    output=[];slot_rates=defaultdict(set);seen=set()
-    for n,(party,account,rate,day) in records:
-        number=_text(account,n,HISTORY_HEADERS[1],required=True)
-        value=_num(rate,n,HISTORY_HEADERS[2],rate=True,ratio=True)
-        start=_day(day,n,epoch)
-        key=(number,start,value);slot=(number,start)
-        slot_rates[slot].add(value)
-        output.append(dict(sheet=sheet,sourceRow=n,account=number,rate=value,effectiveDate=start,
-                           relatedPartyType=party[0].strip(),relatedPartyKind=party[1],duplicate=key in seen))
-        seen.add(key)
+    aliases={heading(name):field for field,names in HISTORY_FIELDS.items() for name in names}
+    preferred={heading(name):field for field,name in HISTORY_PREFERRED.items()}
+    preferred_cols={}
+    fallback_cols={}
+    for i,col in enumerate(headers):
+        key=heading(col)
+        field=preferred.get(key)
+        if field:
+            if field in preferred_cols:bad('INVALID_HEADER','同一业务列有多个表头',1,col)
+            preferred_cols[field]=i
+            continue
+        field=aliases.get(key)
+        if field:
+            if field in fallback_cols:bad('INVALID_HEADER','同一业务列有多个表头',1,col)
+            fallback_cols[field]=i
+    cols={}
+    for field in HISTORY_FIELDS:
+        if field in preferred_cols:cols[field]=preferred_cols[field]
+        elif field in fallback_cols:cols[field]=fallback_cols[field]
+    for field in HISTORY_FIELDS:
+        if field not in cols:bad('INVALID_HEADER','缺少必需列',1,HISTORY_REQUIRED[field])
+    output=[]
+    for n,cells in records:
+        item=dict(sheet=sheet,sourceRow=n)
+        for field in HISTORY_FIELDS:
+            i=cols[field];cell=cells[i];col=headers[i]
+            cell=(strip_balance_mark(cell[0]),*cell[1:])
+            item[field]=strip_balance_mark(_text(cell,n,col,required=True)).strip()
+            if not item[field]:bad('INVALID_ROW','必填字段为空',n,col)
+        output.append(item)
     if not output:bad('NO_VALID_ROWS','历史表没有有效数据行')
-    for row in output:row['conflict']=len(slot_rates[(row['account'],row['effectiveDate'])])>1
     return output

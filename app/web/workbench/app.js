@@ -16,6 +16,15 @@ const differences = ['ALL','MATCH','MISSING_LETTER'];
 function chinaToday() {
   return new Intl.DateTimeFormat('sv-SE', {timeZone: 'Asia/Shanghai'}).format(new Date());
 }
+function chinaStamp() {
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false
+  }).formatToParts(new Date());
+  const pick = type => parts.find(part => part.type === type).value;
+  const hour = pick('hour') === '24' ? '00' : pick('hour');
+  return pick('year') + pick('month') + pick('day') + hour + pick('minute') + pick('second');
+}
 const labels = ['全部记录','仅看差异','待确认利率函'];
 const tabKey = 'workbench.pageTab';
 function readPageTab() {
@@ -30,6 +39,12 @@ function setPageTab(tab) {
   try { sessionStorage.setItem(tabKey, pageTab); } catch (e) {}
 }
 let pageNumber = 1, currentView = 0, pageTab = readPageTab(), ledger, listVersion = 0, firstLoad = true;
+let accountMaps = [];
+let accountMapsPage = 1;
+let pendingMapSave = null;
+let pendingMapDelete = null;
+let linkedLetterChoices = new Map();
+let linkedLetterBankAccount = '';
 let toastTimer, removal, pendingRefresh;
 
 function toast(message) {
@@ -84,12 +99,15 @@ function actionButton(action,label,group,accountId='') {
   return '<button data-act="' + action + '" data-f="' + esc(groupKey(group)) + '" data-a="' + esc(accountId) + '">' + label + '</button>';
 }
 function productCell(account,span,placeholder='—') {
-  return '<td rowspan="' + span + '"><div class="productLine"><b>' + esc(account.productName || '--') +
+  return '<td class="product" rowspan="' + span + '"><div class="productLine"><b>' + esc(account.productName || '--') +
     '</b><span class="productCode">' + esc(account.productCode || (account.accountId?'待补产品代码':'')) + '</span></div><div class="ident"><span>银行账号</span><strong>' +
     esc(account.bankAccount) + '</strong>' +
     (account.openingBank?'<span>开户行</span><strong class="accountOpeningBank" title="'+esc(account.openingBank)+'">'+esc(account.openingBank)+'</strong>':'') +
     '<span>大额支付账号</span><strong>' + esc(account.paymentAccount || placeholder) + '</strong></div>' +
     (account.otherLetterCount>0 ? '<small class="fileInfo">同一银行下，该产品和账号另有 '+esc(account.otherLetterCount)+' 份利率函</small>' : '') + '</td>';
+}
+function tradeAccountCell(number) {
+  return '<td class="tradeAccount">' + esc(number || '--') + '</td>';
 }
 const arrow = '<span class="symbol" aria-hidden="true"><svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M6 3.5 10.5 8 6 12.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg></span>';
 function toggleButton(id, expanded, title) {
@@ -161,9 +179,6 @@ function accountRowList(group, item) {
   const rows = group.draftOnly && !item.rows.length ?
     [{sequence:null,differentFields:[],result:'REVIEW_REQUIRED'}] : item.rows;
   const merge = pageTab === 'review' && rows.length > 1;
-  const actions = account.accountId && (!group.draftOnly || group.draftGroupId)
-    ? actionButton('account','修改',group,account.accountId) + actionButton('delAccount','删除',group,account.accountId)
-    : '—';
   return rows.map((row, index) => {
     const dateDiff = row.differentFields.includes('effectiveDate');
     const rateDiff = row.differentFields.includes('annualRatePct');
@@ -178,14 +193,12 @@ function accountRowList(group, item) {
     const badge = {MISSING_TRANSACTION:'neutral',DATE_OUTSIDE_PERIOD:'bad',SEGMENT_RECOGNITION_ERROR:'bad',REVIEW_REQUIRED:'neutral',MATCH:'',MISMATCH:'bad',MISSING_LETTER:'orphanBadge'}[row.numericResult||row.result];
     const shown = row.transactionValue || (row.result === 'MISSING_TRANSACTION' && row.letterValue) || {};
     const when = pageTab === 'review' ? periodText(shown.effectiveDate) : (shown.effectiveDate || '');
-    const head = !merge || index === 0 ? productCell(account, merge ? rows.length : 1) : '';
-    const ops = !merge || index === 0
-      ? '<td class="rowops"' + (merge ? ' rowspan="' + rows.length + '"' : '') + '>' + actions + '</td>'
-      : '';
-    return '<tr>' + head + '<td class="' + (dateDiff?'flag':'') + '">' +
+    const head = !merge || index === 0 ? tradeAccountCell(account.bankAccount) : '';
+    const matched = !row.comparisonOnly && !group.draftOnly && row.result === 'MATCH';
+    return '<tr' + (matched ? ' class="maintained"' : '') + '>' + head + '<td class="' + (dateDiff?'flag':'') + '">' +
       esc(when) + '</td><td class="rateNum ' + (rateDiff?'flag':'') + '">' +
       esc(fmt(shown.annualRatePct)) + '</td><td class="resultCell"><span' + (gap ? '' : ' title="' + esc(detail || reason) + '"') + ' class="status ' +
-      badge + '">' + status + '</span>' + (gap ? gap + reasonNote(discrepancyReasons(row, true)) : reasonNote(detail)) + '</td>' + ops + '</tr>';
+      badge + '">' + status + '</span>' + (gap ? gap + reasonNote(discrepancyReasons(row, true)) : reasonNote(detail)) + '</td></tr>';
   });
 }
 function draftRowStatus(group,account,row) {
@@ -245,12 +258,12 @@ function renderReviewGroup(group, nested) {
     (group.pendingAssignment ? '' : actionButton('delFile', '删除', group));
   if (!expanded && (group.segments || []).length) {
     return group.segments.map((segment, i) => {
-      const span = group.segments.length;
+    const span = group.segments.length;
       return '<tr class="fileSegment">' + (i ? '' : '<td rowspan="' + span + '">' + heading + '</td>') +
         '<td>' + esc(periodText(segment.effectiveDate)) + '</td><td class="rateNum">' + esc(fmt(segment.annualRatePct)) +
         '</td>' + (i ? '' : '<td class="resultCell" rowspan="' + span + '">' + statusInner + '</td>') +
         (i ? '' : '<td class="rowops" rowspan="' + span + '">' + actions + '</td>') + '</tr>';
-    }).join('');
+  }).join('');
   }
   return '<tr class="' + (nested ? 'fileMember' : 'branchRow') + '"><td>' + heading +
     '</td><td></td><td></td><td class="resultCell">' + statusInner + '</td><td class="rowops">' + actions + '</td></tr>' +
@@ -424,6 +437,101 @@ function findLetterGroup(letterId) {
 function findOverviewLetterByKey(key) {
   return overviewLetterGroups().find(group => groupKey(group) === key) || null;
 }
+async function loadLedgerGroups(query) {
+  const groups = [];
+  let page = 1;
+  let response;
+  do {
+    const params = new URLSearchParams(Object.assign({}, query, {page: String(page)}));
+    response = await workbench.request('/ledger?' + params);
+    groups.push.apply(groups, response.groups || []);
+    page += 1;
+  } while (response.page * response.pageSize < response.totalGroups && page < 51);
+  return groups;
+}
+function confirmedLettersForAccount(groups, bankAccount) {
+  const seen = new Set();
+  const found = [];
+  (groups || []).forEach(group => {
+    [group].concat(group.fileMembers || []).forEach(item => {
+      const face = overviewFace(item);
+      if (!face || item.reviewStatus === 'PENDING' || seen.has(item.letterId)) return;
+      const accounts = (face.face.accounts || []).map(entry => entry.account || entry);
+      if (!accounts.some(account => (account.bankAccount || '').trim() === bankAccount)) return;
+      seen.add(item.letterId);
+      found.push(item);
+    });
+  });
+  return found;
+}
+function linkedLetterMeta(group, bankAccount) {
+  const face = (overviewFace(group) || {}).face || group;
+  const accounts = (face.accounts || []).map(entry => entry.account || entry);
+  const matched = accounts.filter(account => (account.bankAccount || '').trim() === bankAccount);
+  const codes = [...new Set(matched.map(account => (account.productCode || '').trim()).filter(Boolean))];
+  const segments = (face.segments || group.segments || []).length;
+  return [face.bank || group.bank || '', codes.join('、'), segments + ' 段'].filter(Boolean).join(' · ');
+}
+function linkedAccountId(group, bankAccount) {
+  const face = (overviewFace(group) || {}).face || group;
+  const accounts = (face.accounts || []).map(entry => entry.account || entry);
+  const matched = accounts.find(account => (account.bankAccount || '').trim() === bankAccount);
+  return matched && matched.accountId || '';
+}
+async function openLinkedAccount(group, bankAccount) {
+  const accountId = linkedAccountId(group, bankAccount);
+  if (!accountId) {
+    toast('没有找到对应产品户，请刷新后重试');
+    return;
+  }
+  await openEditor('account', group, accountId);
+}
+function openLinkedLetterPicker(bankAccount, letters) {
+  const dialog = el('letterFiles');
+  const body = el('letterFilesBody');
+  const title = el('letterFilesTitle');
+  if (!dialog || !body || !title) {
+    toast('利率函窗口暂不可用，请刷新后重试');
+    return;
+  }
+  linkedLetterChoices = new Map(letters.map(group => [group.letterId, group]));
+  linkedLetterBankAccount = bankAccount;
+  title.textContent = '选择利率函';
+  body.textContent = '';
+  letters.forEach(group => {
+    const row = document.createElement('div');
+    row.className = 'letterFileRow';
+    const head = document.createElement('div');
+    head.className = 'fileHead';
+    const name = document.createElement('strong');
+    name.textContent = group.filename || '利率函';
+    const meta = document.createElement('span');
+    meta.className = 'fileInfo';
+    meta.textContent = linkedLetterMeta(group, bankAccount);
+    const ops = document.createElement('span');
+    ops.className = 'rowops';
+    ops.innerHTML = '<button type="button" data-act="linkedAccount" data-f="' + esc(group.letterId) + '">修改产品户</button>';
+    head.append(name, meta, ops);
+    row.appendChild(head);
+    body.appendChild(row);
+  });
+  if (!dialog.open) dialog.showModal();
+}
+async function openLinkedLetters(bankAccount) {
+  const groups = await loadLedgerGroups({groupByFile: '1', view: 'OVERVIEW', difference: 'ALL', pageSize: '24', q: bankAccount});
+  const letters = confirmedLettersForAccount(groups, bankAccount);
+  if (!letters.length) {
+    toast('没有找到已确认的利率函，请刷新后重试');
+    return;
+  }
+  if (letters.length === 1) {
+    linkedLetterChoices = new Map();
+    linkedLetterBankAccount = bankAccount;
+    await openLinkedAccount(letters[0], bankAccount);
+    return;
+  }
+  openLinkedLetterPicker(bankAccount, letters);
+}
 function openBranchLetters(branch) {
   const dialog = el('letterFiles');
   const body = el('letterFilesBody');
@@ -537,9 +645,9 @@ function tradeRowList(group) {
   if (group.kind === 'MISSING_LETTER') {
     return (group.rows || []).map(row => {
       const value = row.transactionValue || {};
-      return '<tr class="missingRecord">' + productCell(row, 1, '--') +
+      return '<tr class="missingRecord">' + tradeAccountCell(row.bankAccount) +
         '<td>' + esc(value.effectiveDate || '--') + '</td><td class="rateNum">' + esc(fmt(value.annualRatePct) || '--') +
-        '</td><td class="resultCell"><span class="status orphanBadge">缺失利率函</span>' + reasonNote(discrepancyReasons(row)) + '</td><td>--</td></tr>';
+        '</td><td class="resultCell"><span class="status orphanBadge">缺失利率函</span>' + reasonNote(discrepancyReasons(row)) + '</td></tr>';
     });
   }
   return [group].concat(group.fileMembers || []).flatMap(member =>
@@ -554,6 +662,47 @@ function pagerHtml(pages) {
 function tradeRowCount(groups) {
   return (groups || []).reduce((n, group) => n + tradeRowList(group).length, 0);
 }
+function mapRows() {
+  const q = (el('accountMapsSearch').value || '').trim();
+  if (!q) return accountMaps;
+  return accountMaps.filter(row => [row.unlinked ? '未关联' : '已关联', row.bankAccount, row.productCode, row.productName, row.branch, row.department]
+    .some(value => String(value || '').includes(q)));
+}
+function accountMapsSize() {
+  const size = Number(el('accountMapsSize').value);
+  return size === 20 || size === 50 || size === 100 ? size : 10;
+}
+function drawAccountMaps() {
+  const rows = mapRows();
+  const size = accountMapsSize();
+  const pages = Math.max(1, Math.ceil(rows.length / size));
+  if (accountMapsPage > pages) accountMapsPage = pages;
+  const from = (accountMapsPage - 1) * size;
+  const slice = rows.slice(from, from + size);
+  el('accountMapsRows').innerHTML = slice.map((row, index) => '<tr data-map="' + esc(row.bankAccount) + '">' +
+    '<td>' + (from + index + 1) + '</td>' +
+    '<td>' + esc(row.bankAccount) + '</td>' +
+    '<td><input data-field="productCode" value="' + esc(row.productCode) + '"></td>' +
+    '<td><input data-field="productName" value="' + esc(row.productName) + '"></td>' +
+    '<td><input data-field="branch" value="' + esc(row.branch) + '"></td>' +
+    '<td><input data-field="department" value="' + esc(row.department) + '"></td>' +
+    '<td>' + (row.unlinked ? '<span class="mapUnlinked">未关联</span>' : '<button type="button" class="mapLinked" data-act="open-map-letter">已关联</button>') + '</td>' +
+    '<td class="rowops"><button type="button" data-act="save-map">保存</button>' +
+    (row.unlinked ? '<button type="button" data-act="del-map">删除</button>' : '') + '</td></tr>').join('') ||
+    '<tr><td colspan="8" class="empty">确认利率函后，这里会按产品户列出维护关系</td></tr>';
+  el('accountMapsRange').textContent = '共 ' + rows.length + ' 个产品户';
+  const nums = Array.from({length: pages}, (_, i) => '<button type="button" class="' + (accountMapsPage === i + 1 ? 'active' : '') + '" data-map-page="' + (i + 1) + '">' + (i + 1) + '</button>').join('');
+  el('accountMapsPager').innerHTML = '<button type="button" data-map-page="prev"' + (accountMapsPage <= 1 ? ' disabled' : '') + '>‹</button>' + nums +
+    '<button type="button" data-map-page="next"' + (accountMapsPage >= pages ? ' disabled' : '') + '>›</button>';
+}
+async function openAccountMaps() {
+  const mapped = await workbench.request('/account-maps');
+  accountMaps = mapped.items || [];
+  accountMapsPage = 1;
+  el('accountMapsSearch').value = '';
+  drawAccountMaps();
+  el('accountMaps').showModal();
+}
 function draw() {
   if (!ledger) return;
   const s = ledger.statistics;
@@ -565,6 +714,7 @@ function draw() {
   reasonTip.hidden = true;
   el('type').hidden = letters || review;
   el('tradeDayLabel').hidden = letters || review;
+  el('accountMapsBtn').hidden = !letters;
   el('tabs').innerHTML =
     '<button data-tab="letters" class="' + (letters ? 'active' : '') + '">利率函总览</button>' +
     '<button data-tab="trade" class="' + (!letters && !review ? 'active' : '') + '">交易表核对结果</button>' +
@@ -574,7 +724,7 @@ function draw() {
     summaryRateLookup.clear();
     const boards = ledger.letterBoards || [];
     table.querySelector('colgroup').innerHTML = '<col><col><col><col><col class="opsCol">';
-    table.querySelector('thead').innerHTML = '<tr><th>支行 / 产品代码</th><th>账号</th><th>时间段</th><th>年利率</th><th>操作</th></tr>';
+    table.querySelector('thead').innerHTML = '<tr><th>支行 / 产品代码</th><th>银行账号</th><th>时间段</th><th>年利率</th><th>操作</th></tr>';
     const size = Number(el('size').value) || 10;
     const pages = Math.max(1, Math.ceil(boards.length / size));
     if (pageNumber > pages) pageNumber = pages;
@@ -585,10 +735,12 @@ function draw() {
     el('pager').innerHTML = pagerHtml(pages);
     return;
   }
-  table.querySelector('colgroup').innerHTML = '<col class="productCol"><col><col><col class="resultCol"><col class="opsCol">';
+  table.querySelector('colgroup').innerHTML = review
+    ? '<col class="productCol"><col><col><col class="resultCol"><col class="opsCol">'
+    : '<col class="seqCol"><col class="productCol"><col><col><col class="resultCol">';
   table.querySelector('thead').innerHTML = review
-    ? '<tr><th>支行 / 产品账户</th><th>时间段</th><th>年利率</th><th>状态</th><th>操作</th></tr>'
-    : '<tr><th>产品账户</th><th>生效时间</th><th>年利率</th><th class="resultCell">核对结果</th><th>操作</th></tr>';
+    ? '<tr><th>支行 / 产品户</th><th>时间段</th><th>年利率</th><th>状态</th><th>操作</th></tr>'
+    : '<tr><th class="seqCol">序号</th><th>银行账号</th><th>生效时间</th><th>年利率</th><th class="resultCell">核对结果</th></tr>';
   const groups = review ? (ledger.reviewGroups || []) : (ledger.groups || []);
   const tradeRows = review ? null : groups.flatMap(tradeRowList);
   const size = Number(el('size').value) || 10;
@@ -597,7 +749,7 @@ function draw() {
   const from = (pageNumber - 1) * size, to = pageNumber * size;
   el('rows').innerHTML = (review
     ? groups.slice(from, to).map(group => renderReviewGroup(group))
-    : tradeRows.slice(from, to)).join('') ||
+    : tradeRows.slice(from, to).map((html, index) => html.replace(/<tr([^>]*)>/, '<tr$1><td class="seq">' + (from + index + 1) + '</td>'))).join('') ||
     '<tr><td colspan="5" class="empty">没有符合条件的记录</td></tr>';
   el('range').textContent = review
     ? '共 ' + groups.length + ' 份待确认利率函'
@@ -615,6 +767,12 @@ async function loadGroups(base, seq) {
     guard += 1;
   } while (response.page * response.pageSize < response.totalGroups && guard < 50);
   return {response: response, groups: groups};
+}
+async function refreshAccountMaps() {
+  if (!el('accountMaps').open) return;
+  const mapped = await workbench.request('/account-maps');
+  accountMaps = mapped.items || [];
+  drawAccountMaps();
 }
 async function refresh(page=pageNumber) {
   clearTimeout(pendingRefresh);
@@ -645,8 +803,9 @@ async function refresh(page=pageNumber) {
       : pageTab === 'review' ? ledger.reviewGroups.length
       : tradeRowCount(ledger.groups);
     pageNumber = Math.min(page, Math.max(1, Math.ceil(total / size) || 1));
-    firstLoad = false;
+      firstLoad = false;
     draw();
+    await refreshAccountMaps();
     const reviewing = (ledger.reviewGroups || []).some(group =>
       group.analysisPending || (group.fileMembers || []).some(member => member.analysisPending));
     if (ledger.recognitionPending || reviewing ||
@@ -663,7 +822,7 @@ async function refresh(page=pageNumber) {
 }
 el('tabs').addEventListener('click', e=>{
   const b=e.target.closest('[data-tab]'); if (!b) return;
-  setPageTab(b.dataset.tab === 'letters' ? 'letters' : b.dataset.tab === 'review' ? 'review' : 'trade');
+  setPageTab(b.dataset.tab);
   pageNumber = 1;
   draw();
 });
@@ -804,6 +963,112 @@ async function handleLetterAction(act, id, accountId) {
   if (el('letterFiles').open) el('letterFiles').close();
   await openEditor(act, group, accountId);
 }
+el('accountMapsBtn').addEventListener('click', async () => {
+  try { await openAccountMaps(); }
+  catch (error) { toast(error.message); }
+});
+el('accountMapsExport').addEventListener('click', async () => {
+  const button = el('accountMapsExport');
+  button.disabled = true;
+  try { await workbench.download('/account-maps/export.xlsx', '账号部门_' + chinaStamp() + '.xlsx'); }
+  catch (error) { toast(error.message); }
+  finally { button.disabled = false; }
+});
+el('close-accountMaps').addEventListener('click', () => el('accountMaps').close());
+el('accountMapsSearch').addEventListener('input', () => { accountMapsPage = 1; drawAccountMaps(); });
+el('accountMapsSize').addEventListener('change', () => { accountMapsPage = 1; drawAccountMaps(); });
+el('accountMapsPager').addEventListener('click', e => {
+  const b = e.target.closest('[data-map-page]');
+  if (!b || b.disabled) return;
+  const rows = mapRows();
+  const pages = Math.max(1, Math.ceil(rows.length / accountMapsSize()));
+  const v = b.dataset.mapPage;
+  accountMapsPage = v === 'prev' ? Math.max(1, accountMapsPage - 1) : v === 'next' ? Math.min(pages, accountMapsPage + 1) : Number(v);
+  drawAccountMaps();
+});
+el('accountMapsRows').addEventListener('click', async e => {
+  const openMapLetter = e.target.closest('[data-act="open-map-letter"]');
+  if (openMapLetter) {
+    const row = openMapLetter.closest('tr');
+    const current = accountMaps.find(item => item.bankAccount === row.dataset.map);
+    if (!current || current.unlinked) return;
+    openMapLetter.disabled = true;
+    try {
+      await openLinkedLetters(current.bankAccount);
+    } catch (error) {
+      toast(error.message);
+    } finally {
+      openMapLetter.disabled = false;
+    }
+    return;
+  }
+  const delMap = e.target.closest('[data-act="del-map"]');
+  if (delMap) {
+    const row = delMap.closest('tr');
+    const current = accountMaps.find(item => item.bankAccount === row.dataset.map);
+    if (!current || !current.unlinked) return;
+    pendingMapDelete = {bankAccount: current.bankAccount, version: current.version, button: delMap};
+    el('mapDeleteConfirm').returnValue = '';
+    el('mapDeleteDetail').textContent = '删除银行账号「' + current.bankAccount + '」的账号部门记录？';
+    el('mapDeleteConfirm').showModal();
+    return;
+  }
+  const saveMap = e.target.closest('[data-act="save-map"]');
+  if (!saveMap) return;
+  const row = saveMap.closest('tr');
+  const current = accountMaps.find(item => item.bankAccount === row.dataset.map);
+  if (!current) return;
+  const body = {bankAccount: current.bankAccount, version: current.version};
+  for (const input of row.querySelectorAll('input[data-field]')) body[input.dataset.field] = input.value.trim();
+  const missing = [];
+  if (!body.productCode) missing.push('产品代码');
+  if (!body.productName) missing.push('产品名称');
+  if (!body.branch) missing.push('支行');
+  if (!body.department) missing.push('部门');
+  if (missing.length) {
+    toast(missing.join('、') + '不能为空');
+    return;
+  }
+  pendingMapSave = {body: body, button: saveMap};
+  el('mapSaveConfirm').returnValue = '';
+  el('mapSaveDetail').textContent = '保存银行账号「' + current.bankAccount + '」的维护关系？保存后，相关利率函及台账的产品代码、产品名称、支行及部门会按这次维护关系更新。';
+  el('mapSaveConfirm').showModal();
+});
+el('mapDeleteConfirm').addEventListener('close', async () => {
+  const item = pendingMapDelete;
+  pendingMapDelete = null;
+  if (!item || el('mapDeleteConfirm').returnValue !== 'yes') return;
+  item.button.disabled = true;
+  try {
+    await workbench.request('/account-maps/' + encodeId(item.bankAccount), {method:'DELETE', version: item.version});
+    toast('已删除');
+    const mapped = await workbench.request('/account-maps');
+    accountMaps = mapped.items || [];
+    drawAccountMaps();
+  } catch (error) {
+    toast(error.message);
+  } finally {
+    item.button.disabled = false;
+  }
+});
+el('mapSaveConfirm').addEventListener('close', async () => {
+  const item = pendingMapSave;
+  pendingMapSave = null;
+  if (!item || el('mapSaveConfirm').returnValue !== 'yes') return;
+  item.button.disabled = true;
+  try {
+    await workbench.request('/account-maps', {method:'PUT', json: item.body, key: crypto.randomUUID()});
+    toast('已保存，相关利率函及台账的产品代码、产品名称、支行及部门已按维护关系更新');
+    const mapped = await workbench.request('/account-maps');
+    accountMaps = mapped.items || [];
+    drawAccountMaps();
+    await refresh(pageNumber);
+  } catch (error) {
+    toast(error.message);
+  } finally {
+    item.button.disabled = false;
+  }
+});
 el('rows').addEventListener('click', async e=>{
   const b=e.target.closest('[data-act]'); if(!b || !ledger) return;
   const {f:id,act,a:accountId}=b.dataset;
@@ -834,6 +1099,16 @@ el('rows').addEventListener('click', async e=>{
 el('letterFilesBody').addEventListener('click', async e => {
   const b = e.target.closest('[data-act]');
   if (!b || !ledger) return;
+  if (b.dataset.act === 'linkedAccount') {
+    const group = linkedLetterChoices.get(b.dataset.f);
+    if (!group || group.reviewStatus === 'PENDING') {
+      toast('请刷新后重试');
+      return;
+    }
+    if (el('letterFiles').open) el('letterFiles').close();
+    await openLinkedAccount(group, linkedLetterBankAccount);
+    return;
+  }
   await handleLetterAction(b.dataset.act, b.dataset.f, b.dataset.a);
 });
 el('close-letterFiles').addEventListener('click', () => el('letterFiles').close());
@@ -845,7 +1120,7 @@ el('confirm').addEventListener('close',async()=>{
     await workbench.request(item.path,{method:'DELETE',version:item.version});
     workbench.notifyReconciliation();
     const pendingAccount = /\/letters\/[^/]+\/accounts\//.test(item.path) && item.needsReview && item.uploadReview;
-    await refresh();
+  await refresh();
     if (pendingAccount) guidePendingReview('已删除产品户，仍在待确认。点确认后进入利率函总览');
     else toast('已删除');
   }catch(e){toast(e.message); await refresh();}
@@ -1012,6 +1287,96 @@ el('import').addEventListener('click',()=>{
   resetImportResult();
   el('msg').textContent='';
 });
+document.body.appendChild(el('ledgerMenuList'));
+const closeLedgerMenu = () => {
+  el('ledgerMenuList').hidden = true;
+  el('ledgerMenuBtn').setAttribute('aria-expanded', 'false');
+};
+el('ledgerMenuBtn').addEventListener('click', event => {
+  event.stopPropagation();
+  const list = el('ledgerMenuList');
+  const open = list.hidden;
+  if (open) {
+    const box = el('ledgerMenuBtn').getBoundingClientRect();
+    list.style.top = (box.bottom + 8) + 'px';
+    list.style.right = (window.innerWidth - box.right) + 'px';
+    list.style.zIndex = '1000';
+  }
+  list.hidden = !open;
+  el('ledgerMenuBtn').setAttribute('aria-expanded', open ? 'true' : 'false');
+});
+el('ledgerMenuList').addEventListener('click', () => closeLedgerMenu());
+document.addEventListener('click', closeLedgerMenu);
+el('importManual').addEventListener('click',()=>{
+  el('manualLedger').showModal();
+  el('manualMsg').textContent='';
+});
+el('close-manual').addEventListener('click',()=>el('manualLedger').close());
+function askManualImport(preview) {
+  const body = el('manualImportConfirmBody');
+  const checks = preview.checks || [];
+  body.textContent = '';
+  const scroll = document.createElement('div');
+  scroll.className = 'failScroll';
+  const table = document.createElement('table');
+  const head = document.createElement('thead');
+  const headRow = document.createElement('tr');
+  ['关联方类型', '账号', '利率', '生效时间', '部门', '户名', '产品代码', '开户行', '结果', '说明'].forEach(name => {
+    const cell = document.createElement('th');
+    cell.scope = 'col';
+    cell.textContent = name;
+    headRow.appendChild(cell);
+  });
+  head.appendChild(headRow);
+  const rows = document.createElement('tbody');
+  checks.forEach(item => {
+    const row = document.createElement('tr');
+    const values = [item.relatedPartyType || '', item.account || '', item.transactionRate || '—',
+      item.effectiveDate || '—', item.department || '—', item.productName || '—', item.productCode || '—',
+      item.bank || '—', item.resultLabel || '', item.note || ''];
+    values.forEach((value, index) => {
+      const cell = document.createElement('td');
+      cell.textContent = value;
+      if (index === 8 && item.result !== 'MATCH') cell.className = 'bad';
+      row.appendChild(cell);
+    });
+    rows.appendChild(row);
+  });
+  table.append(head, rows);
+  scroll.appendChild(table);
+  body.appendChild(scroll);
+  el('manualImportConfirmCount').textContent = '共 ' + checks.length + ' 条手工台账';
+  el('manualImportConfirmYes').hidden = !checks.some(item => item.result === 'MATCH');
+  const dialog = el('manualImportConfirm');
+  dialog.returnValue = '';
+  dialog.showModal();
+  return new Promise(resolve => {
+    const done = () => {
+      dialog.removeEventListener('close', done);
+      resolve(dialog.returnValue === 'yes' ? 'yes' : null);
+    };
+    dialog.addEventListener('close', done);
+  });
+}
+el('manualFile').addEventListener('change',async e=>{
+  const input=e.target,file=input.files[0];if(!file||input.disabled)return;
+  input.disabled=true;el('manualMsg').textContent='正在核对账号部门…';
+  try{
+    const preview=await workbench.submitFile('/ledger/manual-preview',file);
+    el('manualMsg').textContent='';
+    const choice=await askManualImport(preview);
+    if(choice!=='yes')return;
+    el('manualMsg').textContent='正在导入手工台账…';
+    const result=await workbench.submitFile('/ledger/manual-import',file);
+    const day=result.businessDay?String(result.businessDay).replace(/^(\d{4})(\d{2})(\d{2})$/,'$1-$2-$3'):'';
+    const summary='手工台账：已导入 '+String(Number(result.importedRows)||0)+' 条（利率维护日为 '+(day||'')+'），未导入 '+String(Number(result.unmatchedRows)||0)+' 条';
+    el('manualLedger').close();
+    toast(summary);
+    workbench.notifyReconciliation();
+    await refresh();
+  }catch(error){el('manualMsg').textContent=error.message;if(!el('manualLedger').open)toast(error.message);}
+  finally{input.disabled=false;input.value='';}
+});
 el('close-import').addEventListener('click',()=>el('imp').close());
 el('csv').addEventListener('change',async e=>{
   const input=e.target,file=input.files[0];if(!file||input.disabled)return;
@@ -1050,7 +1415,8 @@ for(const [id,path,name,absolute] of [
   ['exportLedger','/deposit/api/rate/ops/ledger/export.xlsx','成功台账.xlsx',true]
 ]) el(id).addEventListener('click',async()=>{
   el(id).disabled=true;
-  try{await workbench.download(path,name,absolute);}catch(e){toast(e.message);}finally{el(id).disabled=false;}
+  const filename = id === 'exportLedger' ? '成功台账_' + chinaStamp() + '.xlsx' : name;
+  try{await workbench.download(path,filename,absolute);}catch(e){toast(e.message);}finally{el(id).disabled=false;}
 });
 function validateLetterFile(file) {
   const extension=file.name.split('.').pop().toLowerCase();
@@ -1140,7 +1506,7 @@ function askPartialImport(checks) {
   const table = document.createElement('table');
   const head = document.createElement('thead');
   const headRow = document.createElement('tr');
-  ['关联方类型', '账号', '利率', '生效时间', '核对结果', '说明'].forEach(name => {
+  ['关联方类型', '账号', '利率', '生效时间', '支行', '产品代码', '核对结果', '说明'].forEach(name => {
     const cell = document.createElement('th');
     cell.scope = 'col';
     cell.textContent = name;
@@ -1151,12 +1517,12 @@ function askPartialImport(checks) {
   checks.forEach(item => {
     const row = document.createElement('tr');
     const values = [item.relatedPartyType || '', item.account || '', item.transactionRate || '—',
-      item.effectiveDate || '—', item.resultLabel || '', item.note || ''];
+      item.effectiveDate || '—', item.bank || '—', item.productCode || '—', item.resultLabel || '', item.note || ''];
     values.forEach((value, index) => {
       const cell = document.createElement('td');
       cell.textContent = value;
-      if (index === 4 && item.result === 'MISMATCH') cell.className = 'bad';
-      if (index === 4 && item.result === 'MISSING_TRANSACTION') cell.className = 'warn';
+      if (index === 6 && item.result === 'MISMATCH') cell.className = 'bad';
+      if (index === 6 && item.result === 'MISSING_TRANSACTION') cell.className = 'warn';
       row.appendChild(cell);
     });
     rows.appendChild(row);

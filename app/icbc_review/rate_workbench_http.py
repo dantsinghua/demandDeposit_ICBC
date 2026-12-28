@@ -9,13 +9,14 @@ from pathlib import Path
 import re
 from urllib.parse import quote
 
-from .rate_balance_workbench import BalanceWorkbench, period_for
+from .rate_balance_workbench import BalanceWorkbench
 from .rate_files import bounded_bytes, clean_filename, validate_letter
 from .rate_workbench_sources import blank, convert, preview
 from .rate_workbench_native import configure_pdfium, word_asset
 from .rate_workbench_doc import read_doc
 from .rate_workbench_store import WorkbenchError, WorkbenchStore
 from . import rate_workbench_compare as comparisons
+from . import rate_manual_ledger as manual_ledger
 
 LOG = logging.getLogger('icbc_deposit')
 PREFIX='/api/v1/'
@@ -51,6 +52,31 @@ def read_file(ctype, body):
     data=parts[0].get_payload(decode=True)
     bounded_bytes(data)
     return name,data
+
+
+def read_named_files(ctype, body, names):
+    header=Message()
+    header['Content-Type']=ctype
+    boundary=header.get_param('boundary')
+    if header.get_content_type()!='multipart/form-data' or not boundary or not re.fullmatch(r"[\w'()+,./:=? -]{1,70}",boundary,re.ASCII):
+        raise RequestError(415,'MULTIPART_REQUIRED','请选择文件上传')
+    parsed=BytesParser(policy=policy.default).parsebytes(b'Content-Type: '+ctype.encode('ascii')+b'\r\nMIME-Version: 1.0\r\n\r\n'+body)
+    parts=list(parsed.iter_parts())
+    if parsed.defects or len(parts)!=len(names):
+        raise RequestError(422,'INVALID_FILE','请求须同时包含余额表和历史复核表')
+    found={}
+    for part in parts:
+        if part.is_multipart() or part.get_content_disposition()!='form-data':
+            raise RequestError(422,'INVALID_FILE','请求须同时包含余额表和历史复核表')
+        field=part.get_param('name', header='content-disposition')
+        if field not in names or field in found:
+            raise RequestError(422,'INVALID_FILE','请求须同时包含余额表和历史复核表')
+        data=part.get_payload(decode=True)
+        bounded_bytes(data)
+        found[field]=(clean_filename(part.get_filename()), data)
+    if set(found)!=set(names):
+        raise RequestError(422,'INVALID_FILE','请求须同时包含余额表和历史复核表')
+    return found
 
 
 def read_json(headers,body):
@@ -106,8 +132,8 @@ class WorkbenchHttp:
         actor=session['username']
         if route==EXPORT and method=='GET':
             data=comparisons.success_ledger(self.store,self.operations,query,export=True)
-            stamp=datetime.fromtimestamp(self.app.clock(),timezone(timedelta(hours=8))).strftime('%Y%m%d')
-            name=f'活期存款利率核对-成功台账-{stamp}.xlsx'
+            stamp=datetime.fromtimestamp(self.app.clock(),timezone(timedelta(hours=8))).strftime('%Y%m%d%H%M%S')
+            name=f'成功台账_{stamp}.xlsx'
             return response(200,data,MIME_XLSX,{'Content-Disposition':content_disposition(name)})
         if route=='/api/rate/ops/ledger' and method=='GET':
             return response(200,comparisons.success_ledger(self.store,self.operations,query))
@@ -115,11 +141,23 @@ class WorkbenchHttp:
         key=headers.get('idempotency-key','')
         if parts[0] == 'balance':
             return self.balance_request(method, parts[1:], headers, body, query, actor, key)
-        if method=='POST' and (parts in (['sources'],['letters'],['transactions','import']) or (len(parts)==3 and parts[2] in ('accounts','overwrite'))):
+        if method=='POST' and (parts in (['sources'],['letters'],['transactions','import'],['ledger','manual-import'],['ledger','manual-preview']) or (len(parts)==3 and parts[2] in ('accounts','overwrite'))):
             if not 1<=len(key)<=200 or not key.isprintable():
                 raise RequestError(400,'IDEMPOTENCY_REQUIRED','写入操作缺少有效的幂等键')
         if parts==['ledger'] and method=='GET':
-            return response(200,comparisons.list_ledger(self.store,query))
+            return response(200,self.store.overlay_pending_ledger(comparisons.list_ledger(self.store,query)))
+        if parts==['account-maps'] and method=='GET':
+            return response(200,self.store.account_maps())
+        if parts==['account-maps','export.xlsx'] and method=='GET':
+            stamp=datetime.fromtimestamp(self.app.clock(),timezone(timedelta(hours=8))).strftime('%Y%m%d%H%M%S')
+            return response(200,self.store.export_account_maps(),MIME_XLSX,
+                            {'Content-Disposition':content_disposition('账号部门_'+stamp+'.xlsx')})
+        if parts==['account-maps'] and method=='PUT':
+            if not 1<=len(key)<=200 or not key.isprintable():
+                raise RequestError(400,'IDEMPOTENCY_REQUIRED','写入操作缺少有效的幂等键')
+            return response(200,self.store.save_account_map(read_json(headers,body),actor=actor))
+        if len(parts)==2 and parts[0]=='account-maps' and method=='DELETE':
+            return response(200,self.store.delete_account_map(parts[1],version(headers),actor=actor))
         if parts==['sources','recognition-status'] and method=='GET':
             values = query.get('ids', [])
             if len(values) != 1 or not re.fullmatch(r'[0-9a-f]{32}(?:,[0-9a-f]{32}){0,49}',values[0]):
@@ -214,6 +252,12 @@ class WorkbenchHttp:
                 raise RequestError(422,'INVALID_QUERY','请确认是否继续导入')
             replace_matched=None if choice[0] is None else choice[0]=='1'
             return response(200,comparisons.import_transactions(self.store,name,data,key,actor,now=datetime.fromtimestamp(self.app.clock(),timezone.utc),replace_matched=replace_matched,ack_future=future[0]=='1',ack_partial=partial[0]=='1',operations=self.operations))
+        if parts==['ledger','manual-preview'] and method=='POST':
+            name,data=read_file(headers.get('content-type',''),body)
+            return response(200,manual_ledger.preview_manual(self.store,name,data))
+        if parts==['ledger','manual-import'] and method=='POST':
+            name,data=read_file(headers.get('content-type',''),body)
+            return response(200,manual_ledger.import_manual(self.store,name,data,key,actor,now=datetime.fromtimestamp(self.app.clock(),timezone.utc)))
         if parts==['transactions','template'] and method=='GET':
             return response(200,comparisons.transaction_template(self.store),MIME_XLSX,
                             {'Content-Disposition':content_disposition('交易表导入模板.xlsx')})
@@ -234,7 +278,7 @@ class WorkbenchHttp:
         if method in ('POST', 'PUT') and not (1 <= len(key) <= 200 and key.isprintable()):
             raise RequestError(400, 'IDEMPOTENCY_REQUIRED', '余额写入需要有效的幂等键')
         response = self.app.response
-        if method == 'GET' and parts in (['state'], ['quarter', 'export.xlsx']):
+        if method == 'GET' and parts in (['state'], ['quarter', 'export.xlsx'], ['daily', 'export.xlsx']):
             day = parameter('day')
             raw_filters = parameter('filters', '{}')
             if len(raw_filters) > 10000:
@@ -247,14 +291,42 @@ class WorkbenchHttp:
                        'filters': filters}
             if parts == ['state']:
                 return response(200, self.balance.state(day, parameter('tab','daily'), options))
+            if parts == ['daily', 'export.xlsx']:
+                data = self.balance.export(day, options, tab='daily')
+                stamp = datetime.fromtimestamp(self.app.clock(), timezone(timedelta(hours=8))).strftime('%Y%m%d%H%M%S')
+                return response(200, data, MIME_XLSX, {'Content-Disposition': content_disposition('日末核对_'+stamp+'.xlsx')})
             data = self.balance.export(day, options)
-            return response(200, data, MIME_XLSX, {'Content-Disposition': content_disposition('季末核对_'+period_for(day)['settlement']+'.xlsx')})
+            stamp = datetime.fromtimestamp(self.app.clock(), timezone(timedelta(hours=8))).strftime('%Y%m%d%H%M%S')
+            return response(200, data, MIME_XLSX, {'Content-Disposition': content_disposition('季末核对_'+stamp+'.xlsx')})
 
-        if method == 'POST' and parts in (['import'], ['history', 'import']):
+        if method == 'POST' and parts in (['quarter', 'delete'], ['history', 'delete']):
+            day = parameter('day')
+            if parts == ['quarter', 'delete']:
+                value = self.balance.delete_quarter_balance(day, actor=actor, key=key)
+            else:
+                value = self.balance.delete_history(day, actor=actor, key=key, as_of=parameter('asOf', day))
+            return response(200, value)
+        if method == 'POST' and parts == ['quarter', 'pair']:
+            received_at = self.app.clock()
+            files = read_named_files(headers.get('content-type', ''), body, ('balance', 'history'))
+            value = self.balance.import_quarter_pair(parameter('day'), files['balance'][0], files['balance'][1],
+                                                     files['history'][0], files['history'][1],
+                                                     received_at=received_at, actor=actor, key=key,
+                                                     as_of=parameter('asOf', parameter('day')))
+            return response(201, value)
+        if method == 'POST' and parts in (['import'], ['quarter', 'import'], ['quarter', 'validate'],
+                                          ['history', 'import'], ['history', 'validate']):
             received_at = self.app.clock()
             filename, original = read_file(headers.get('content-type', ''), body)
+            if parts == ['quarter', 'validate']:
+                return response(200, self.balance.validate_balance(filename, original))
+            if parts == ['history', 'validate']:
+                return response(200, self.balance.validate_history(filename, original))
             if parts == ['import']:
                 value = self.balance.import_balance(filename, original, received_at=received_at, actor=actor, key=key)
+            elif parts == ['quarter', 'import']:
+                value = self.balance.import_balance(filename, original, received_at=received_at, actor=actor, key=key,
+                                                    day=parameter('day'), quarter=True)
             else:
                 day = parameter('day')
                 value = self.balance.import_history(day, filename, original, actor=actor, key=key,

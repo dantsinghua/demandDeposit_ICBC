@@ -73,6 +73,9 @@ RUNTIME_TABLES = (
        owner TEXT NOT NULL,value TEXT NOT NULL,at TEXT NOT NULL,PRIMARY KEY(kind,id))""",
     """CREATE TABLE IF NOT EXISTS wb_idempotency(workspace_id TEXT NOT NULL,action TEXT NOT NULL,key TEXT NOT NULL,
        request_hash TEXT NOT NULL,response TEXT NOT NULL,PRIMARY KEY(workspace_id,action,key))""",
+    """CREATE TABLE IF NOT EXISTS wb_account_maps(workspace_id TEXT NOT NULL,bank_account TEXT NOT NULL,
+       product_code TEXT NOT NULL,product_name TEXT NOT NULL,branch TEXT NOT NULL,department TEXT NOT NULL,
+       version INTEGER NOT NULL,updated_at TEXT NOT NULL,PRIMARY KEY(workspace_id,bank_account))""",
 )
 FORMATS = {"pdf":"PDF","doc":"DOC","docx":"DOCX","bmp":"IMAGE","jpg":"IMAGE","jpeg":"IMAGE","png":"IMAGE","webp":"IMAGE"}
 REVIEW_RULE_VERSION = 5
@@ -363,6 +366,246 @@ class WorkbenchStore:
             if "native_kept_before_confirm_gate" not in meta:
                 self._keep_historical_native_letters(con)
                 con.execute("INSERT INTO meta VALUES ('native_kept_before_confirm_gate','1')")
+            self._seed_account_maps(con)
+
+    def _account_map(self, con, number):
+        number = number.strip() if isinstance(number, str) else ""
+        if not number:
+            return None
+        return con.execute(
+            "SELECT * FROM wb_account_maps WHERE workspace_id=? AND bank_account=?",
+            (self.workspace, number)).fetchone()
+
+    def _apply_account_maps(self, con, payload):
+        """已维护的银行账号，确认时带入产品代码、产品名称和支行。"""
+        if not isinstance(payload, dict):
+            return
+        accounts = payload.get("accounts")
+        if not isinstance(accounts, list):
+            return
+        branches = []
+        for account in accounts:
+            if not isinstance(account, dict):
+                continue
+            row = self._account_map(con, account.get("bankAccount"))
+            if not row:
+                continue
+            if row["product_code"]:
+                account["productCode"] = row["product_code"]
+            if row["product_name"]:
+                account["productName"] = row["product_name"]
+            if row["branch"]:
+                account["openingBank"] = row["branch"]
+                branches.append(row["branch"])
+        if branches and len(set(branches)) == 1:
+            payload["bank"] = branches[0]
+
+    def _remember_account_maps(self, con, letter):
+        """确认后按银行账号留下维护关系。已有部门不因这次确认被清空。"""
+        bank = (letter.get("bank") or "").strip()
+        for account in letter.get("accounts") or []:
+            number = (account.get("bankAccount") or "").strip()
+            if not number:
+                continue
+            code = (account.get("productCode") or "").strip()
+            name = (account.get("productName") or "").strip()
+            row = self._account_map(con, number)
+            opening = (account.get("openingBank") or "").strip()
+            if row:
+                # 账号部门已维护的支行按账号保留，不因整封函的出函机构被改回。
+                next_code, next_name = code or row["product_code"], name or row["product_name"]
+                next_branch = (row["branch"] or "").strip() or opening or bank
+                if (next_code, next_name, next_branch) == (row["product_code"], row["product_name"], row["branch"]):
+                    continue
+                con.execute("""UPDATE wb_account_maps SET product_code=?,product_name=?,branch=?,version=version+1,updated_at=?
+                               WHERE workspace_id=? AND bank_account=?""",
+                            (next_code, next_name, next_branch, utcnow(), self.workspace, number))
+            else:
+                con.execute("""INSERT INTO wb_account_maps(workspace_id,bank_account,product_code,product_name,branch,department,version,updated_at)
+                               VALUES (?,?,?,?,?,'',1,?)""",
+                            (self.workspace, number, code, name, opening or bank, utcnow()))
+
+    def _seed_account_maps(self, con):
+        rows = con.execute("""SELECT l.bank,a.bank_account,a.product_code,a.product_name
+                              FROM letters l JOIN accounts a ON a.letter_id=l.letter_id
+                              WHERE l.workspace_id=? AND l.review_status='VERIFIED'
+                              ORDER BY l.rowid""", (self.workspace,)).fetchall()
+        for row in rows:
+            number = (row["bank_account"] or "").strip()
+            if not number or self._account_map(con, number):
+                continue
+            con.execute("""INSERT INTO wb_account_maps(workspace_id,bank_account,product_code,product_name,branch,department,version,updated_at)
+                           VALUES (?,?,?,?,?,'',1,?)""",
+                        (self.workspace, number, (row["product_code"] or "").strip(), (row["product_name"] or "").strip(),
+                         (row["bank"] or "").strip(), utcnow()))
+
+    def _linked_map_accounts(self, con):
+        """已确认利率函上仍在的产品户。按产品户判断，不按整封利率函是否还在。"""
+        rows = con.execute("""SELECT DISTINCT a.bank_account FROM accounts a
+                              JOIN letters l ON l.letter_id=a.letter_id
+                              WHERE a.workspace_id=? AND l.workspace_id=? AND l.review_status='VERIFIED'""",
+                           (self.workspace, self.workspace)).fetchall()
+        return {(row["bank_account"] or "").strip() for row in rows if (row["bank_account"] or "").strip()}
+
+    def _account_map_item(self, row, linked):
+        return dict(bankAccount=row["bank_account"], productCode=row["product_code"], productName=row["product_name"],
+                    branch=row["branch"], department=row["department"], version=row["version"],
+                    linked=linked, unlinked=not linked)
+
+    def account_maps(self):
+        with self.connection() as con:
+            rows = con.execute("""SELECT bank_account,product_code,product_name,branch,department,version
+                                  FROM wb_account_maps WHERE workspace_id=?""",
+                               (self.workspace,)).fetchall()
+            linked = self._linked_map_accounts(con)
+            items = [self._account_map_item(r, r["bank_account"] in linked) for r in rows]
+            items.sort(key=lambda item: (0 if item["unlinked"] else 1, item["bankAccount"]))
+            return {"items": items}
+
+    def export_account_maps(self):
+        from .rate_workbench_import import tabular_xlsx
+        headers = ("序号", "银行账号", "产品代码", "产品名称", "支行", "部门", "关联利率函产品户")
+        rows = []
+        for index, item in enumerate(self.account_maps()["items"], 1):
+            rows.append((index, item["bankAccount"], item["productCode"], item["productName"],
+                         item["branch"], item["department"], "未关联" if item["unlinked"] else "已关联"))
+        return tabular_xlsx(headers, rows)
+
+    def save_account_map(self, payload, *, actor):
+        if not isinstance(payload, dict):
+            val.invalid("维护关系必须为对象", "accountMap")
+        number = val.text(payload.get("bankAccount"), "bankAccount")
+        code = val.text(payload.get("productCode"), "productCode") if payload.get("productCode") else ""
+        name = val.text(payload.get("productName"), "productName") if payload.get("productName") else ""
+        branch = val.text(payload.get("branch"), "branch") if payload.get("branch") else ""
+        department = val.text(payload.get("department"), "department") if payload.get("department") else ""
+        missing = [label for value, label in ((code, "产品代码"), (name, "产品名称"), (branch, "支行"), (department, "部门")) if not value]
+        if missing:
+            val.invalid("、".join(missing) + "不能为空", "accountMap")
+        with self.connection(True) as con:
+            before = self._account_map(con, number)
+            version = payload.get("version")
+            if before and version is not None and version != before["version"]:
+                conflict("维护关系已变更，请刷新后重试")
+            if before:
+                con.execute("""UPDATE wb_account_maps SET product_code=?,product_name=?,branch=?,department=?,version=version+1,updated_at=?
+                               WHERE workspace_id=? AND bank_account=?""",
+                            (code, name, branch, department, utcnow(), self.workspace, number))
+            else:
+                con.execute("""INSERT INTO wb_account_maps(workspace_id,bank_account,product_code,product_name,branch,department,version,updated_at)
+                               VALUES (?,?,?,?,?,?,1,?)""",
+                            (self.workspace, number, code, name, branch, department, utcnow()))
+            self._sync_account_map(con, number, code, name, branch, actor)
+            after = self._account_map(con, number)
+            self.audit(con, actor, "saveAccountMap", number, dict(before) if before else None, dict(after))
+            linked = number in self._linked_map_accounts(con)
+            return self._account_map_item(after, linked)
+
+    def delete_account_map(self, number, version, *, actor):
+        number = val.text(number, "bankAccount")
+        with self.connection(True) as con:
+            before = self._account_map(con, number)
+            if not before:
+                not_found()
+            if version != before["version"]:
+                conflict("维护关系已变更，请刷新后重试")
+            if number in self._linked_map_accounts(con):
+                conflict("该产品户仍在已确认利率函上，不能删除")
+            con.execute("DELETE FROM wb_account_maps WHERE workspace_id=? AND bank_account=?",
+                        (self.workspace, number))
+            self.audit(con, actor, "deleteAccountMap", number, dict(before), None)
+            return {"bankAccount": number, "removed": True}
+
+    def department_for_account(self, number):
+        with self.connection() as con:
+            row = self._account_map(con, number)
+            return (row["department"] or "").strip() if row else ""
+
+    def _map_changed_accounts(self, before, after, number):
+        """账号部门改了已确认函上的产品户时，记下这次动到的账户。"""
+        if (before.get("bank") or "") != (after.get("bank") or ""):
+            return [account["accountId"] for account in after.get("accounts") or [] if account.get("accountId")]
+        prior = {account.get("accountId"): account for account in before.get("accounts") or []}
+        changed = []
+        for account in after.get("accounts") or []:
+            if (account.get("bankAccount") or "") != number:
+                continue
+            old = prior.get(account.get("accountId")) or {}
+            if any((account.get(key) or "") != (old.get(key) or "")
+                   for key in ("productName", "productCode", "openingBank")):
+                changed.append(account["accountId"])
+        return changed
+
+    def _record_map_letter_save(self, con, before, after, changed, actor):
+        """配置表改动已经写到已确认函上后，按改完后的函再记一笔保存。"""
+        if not changed or after.get("reviewStatus") not in ("VERIFIED", "NOT_REQUIRED"):
+            return after
+        self.audit(con, actor, "save", after["letterId"], before,
+                   dict(after, operatorChangedAccounts=sorted(changed)))
+        return self._letter(con, after["letterId"], local_values=True)
+
+    def repair_map_letter_saves(self, *, actor):
+        """已经按账号部门改过、但还没补记保存的已确认函，按现在的函内容补记一笔。"""
+        repaired = []
+        with self.connection(True) as con:
+            rows = con.execute("""SELECT letter_id, review_status FROM letters WHERE workspace_id=?""",
+                               (self.workspace,)).fetchall()
+            for row in rows:
+                if row["review_status"] not in ("VERIFIED", "NOT_REQUIRED"):
+                    continue
+                letter = self._letter(con, row["letter_id"], local_values=True)
+                receipts = manual_evidence(con, self.workspace, lid=row["letter_id"])
+                history = receipts.get(row["letter_id"], {})
+                saved = manual_accounts(history, letter["sourceId"],
+                                        letter["bank"], letter.get("accounts") or [], letter.get("segments") or [])
+                changed = []
+                for account in letter.get("accounts") or []:
+                    if account.get("accountId") in saved or account.get("accountId") not in history:
+                        continue
+                    mapped = self._account_map(con, account.get("bankAccount"))
+                    if not mapped:
+                        continue
+                    if ((mapped["product_name"] or "") == (account.get("productName") or "")
+                            and (mapped["product_code"] or "") == (account.get("productCode") or "")
+                            and (not mapped["branch"] or (mapped["branch"] or "") == (letter.get("bank") or ""))):
+                        changed.append(account["accountId"])
+                if not changed:
+                    continue
+                letter = self._record_map_letter_save(con, letter, letter, changed, actor)
+                self._publish_overview(con, letter)
+                repaired.append(letter["letterId"])
+        return repaired
+
+    def _sync_account_map(self, con, number, code, name, branch, actor):
+        letters = con.execute("""SELECT DISTINCT l.letter_id FROM letters l JOIN accounts a ON a.letter_id=l.letter_id
+                                 WHERE l.workspace_id=? AND a.bank_account=?""",
+                              (self.workspace, number)).fetchall()
+        for item in letters:
+            lid = item["letter_id"]
+            before = self._letter(con, lid, local_values=True)
+            if code:
+                con.execute("UPDATE accounts SET product_code=? WHERE letter_id=? AND bank_account=?", (code, lid, number))
+            if name:
+                con.execute("UPDATE accounts SET product_name=? WHERE letter_id=? AND bank_account=?", (name, lid, number))
+            if branch:
+                for account in con.execute("SELECT account_id FROM accounts WHERE letter_id=? AND bank_account=?",
+                                           (lid, number)).fetchall():
+                    con.execute("INSERT OR REPLACE INTO wb_account_evidence(workspace_id,account_id,opening_bank) VALUES (?,?,?)",
+                                (self.workspace, account["account_id"], branch))
+                accounts = con.execute("SELECT bank_account FROM accounts WHERE letter_id=?", (lid,)).fetchall()
+                branches = []
+                for account in accounts:
+                    mapped = self._account_map(con, account["bank_account"])
+                    if mapped and mapped["branch"]:
+                        branches.append(mapped["branch"])
+                if branches and len(set(branches)) == 1:
+                    con.execute("UPDATE letters SET bank=? WHERE letter_id=?", (branches[0], lid))
+            con.execute("UPDATE letters SET version=version+1 WHERE letter_id=?", (lid,))
+            letter = self._letter(con, lid, local_values=True)
+            if letter.get("reviewStatus") in ("VERIFIED", "NOT_REQUIRED"):
+                letter = self._record_map_letter_save(
+                    con, before, letter, self._map_changed_accounts(before, letter, number), actor)
+                self._publish_overview(con, letter)
 
     def _keep_historical_native_letters(self, con):
         """12月17日确认门槛之前已经在用、且没有待核问题的正文函，仍算无需复核，留在总览。
@@ -1964,6 +2207,11 @@ class WorkbenchStore:
                     pageHints=self._page_hints(con,row["source_id"],lid),postingStatus=posting_status,postingIssues=posting_issues)
         if maintained:detail.update(comparisonBasis='MANUAL_SAVE',manualAccountIds=sorted(maintained))
         if removed:detail['removedDuplicate']=True
+        for account in accounts:
+            mapped = self._account_map(con, account.get("bankAccount"))
+            branch = (mapped["branch"] or "").strip() if mapped else ""
+            if branch:
+                account["openingBank"] = branch
         return self._decorate_policy(con,detail)
 
     def _page_hints(self,con,sid,lid):
@@ -2042,9 +2290,48 @@ class WorkbenchStore:
         if status == "VERIFIED" or letter.get("reviewPolicy") == "NATIVE_TEXT":
             self._publish_overview(con, letter)
 
+    def _overlay_pending_maps(self, con, letter):
+        """待确认函按账号部门带出已维护的产品代码、产品名称和支行。"""
+        if not isinstance(letter, dict) or letter.get("reviewStatus") != "PENDING":
+            return letter
+        self._apply_account_maps(con, letter)
+        return letter
+
+    def overlay_pending_ledger(self, data):
+        if not isinstance(data, dict):
+            return data
+        maps = {item["bankAccount"]: item for item in self.account_maps()["items"]}
+
+        def overlay_group(group):
+            if not isinstance(group, dict):
+                return
+            branches = []
+            pending = group.get("reviewStatus") == "PENDING"
+            for item in group.get("accounts") or []:
+                account = item.get("account") if isinstance(item, dict) and "account" in item else item
+                if not isinstance(account, dict):
+                    continue
+                mapped = maps.get((account.get("bankAccount") or "").strip()) or {}
+                if pending:
+                    if mapped.get("productCode"):
+                        account["productCode"] = mapped["productCode"]
+                    if mapped.get("productName"):
+                        account["productName"] = mapped["productName"]
+                if mapped.get("branch"):
+                    account["openingBank"] = mapped["branch"]
+                    branches.append(mapped["branch"])
+            if pending and branches and len(set(branches)) == 1:
+                group["bank"] = branches[0]
+            for member in group.get("fileMembers") or []:
+                overlay_group(member)
+
+        for group in data.get("groups") or []:
+            overlay_group(group)
+        return data
+
     def get_letter(self,letter_id):
         with self.connection() as con:
-            return self._letter(con,letter_id)
+            return self._overlay_pending_maps(con, self._letter(con,letter_id))
 
     def _checked(self,con,lid,version):
         letter = self._letter(con,lid)
@@ -2078,6 +2365,9 @@ class WorkbenchStore:
         action = payload.get("action","SAVE")
         if action not in ("CONFIRM_REVIEW","SAVE"):
             val.invalid("未知复核动作","action")
+        if old is None:
+            # 新导入的利率函识别到已维护账号时，先带入产品代码、产品名称和支行
+            self._apply_account_maps(con, payload)
         bank = val.text(payload.get("bank"),"bank")
         # A recovered blank product code is a real incomplete field. Other rows in the
         # same group remain editable, but a new account may not introduce another blank.
@@ -2177,6 +2467,12 @@ class WorkbenchStore:
             elif prior=="VERIFIED":
                 # 已确认过的函，改利率、改户不再退回上传时的待复核
                 status="VERIFIED"
+        if status=="VERIFIED":
+            self._apply_account_maps(con, payload)
+            bank = val.text(payload.get("bank"),"bank")
+            accounts = [val.account(a,keep_missing_code=isinstance(a,dict) and isinstance(a.get("accountId"),str)
+                                    and a["accountId"] in empty_codes)
+                        for a in val.sequence(payload.get("accounts"),"accounts")]
         if status=="VERIFIED" and not raw.get("analysisPending") and not self._unassigned(con,sid) and (
                 raw.get("postingEligible") is True or (old is None and operator)):
             con.execute("UPDATE wb_source_evidence SET posting_eligible=1 WHERE workspace_id=? AND source_id=?",(self.workspace,sid))
@@ -2220,6 +2516,8 @@ class WorkbenchStore:
         self._store_seal_date(con, sid, payload)
         result = self._letter(con,lid,stored_openings=operator,local_values=True)
         self._apply_rules(con,result)
+        if status=="VERIFIED":
+            self._remember_account_maps(con, result)
         return result
 
     def _resolve(self,con,sid,groups,decisions,actor):
@@ -2435,6 +2733,8 @@ class WorkbenchStore:
             if any(edits[aid]['deleted'] for aid in submitted_ids if aid in edits):
                 conflict("草稿中已删除的账户不能重新保存")
             empty=any(e['deleted'] and e['groupId']==lid for e in edits.values())
+            if actor=='admin' and group.get("action","SAVE") in ("SAVE","CONFIRM_REVIEW"):
+                self._apply_account_maps(con, group)
             letter = self._write_group(con,sid,lid,group,operator=actor=='admin',
                 restore_empty_codes=blank_codes if (row_only or edits or
                     (actor=='recognition' and (raw.get('nativePartialAccounts') or {}).get(lid))) else (),
@@ -2570,6 +2870,33 @@ class WorkbenchStore:
         bindings = self._bindings(con,numbers)
         if action != "CONFIRM_REVIEW":
             self._seed_overview_if_needed(con, before)
+        if action != "CONFIRM_REVIEW" and before.get("reviewStatus") in ("VERIFIED", "NOT_REQUIRED"):
+            # 已确认函的文件设置不再改支行、产品名称、产品代码和银行账号
+            payload = dict(payload, bank=before.get("bank"))
+            prior = {a["accountId"]: a for a in before.get("accounts") or []}
+            kept = []
+            for account in payload.get("accounts") or []:
+                if isinstance(account, dict) and account.get("accountId") in prior:
+                    old = prior[account["accountId"]]
+                    account = dict(account, productName=old.get("productName"), productCode=old.get("productCode"),
+                                   bankAccount=old.get("bankAccount"))
+                kept.append(account)
+            payload["accounts"] = kept
+        if action != "CONFIRM_REVIEW" and before.get("reviewStatus") == "PENDING":
+            # 账号部门已有该账号时，银行账号保持原值；产品代码、产品名称和支行随后按账号部门带入。
+            payload = dict(payload)
+            prior = {a["accountId"]: a for a in before.get("accounts") or []}
+            kept = []
+            for account in payload.get("accounts") or []:
+                if isinstance(account, dict) and account.get("accountId") in prior:
+                    old = prior[account["accountId"]]
+                    mapped = self._account_map(con, old.get("bankAccount"))
+                    if mapped:
+                        account = dict(account, bankAccount=old.get("bankAccount"))
+                kept.append(account)
+            payload["accounts"] = kept
+        if action == "CONFIRM_REVIEW" or before.get("reviewStatus") in ("VERIFIED", "NOT_REQUIRED", "PENDING"):
+            self._apply_account_maps(con, payload)
         after = self._write_group(con,before["sourceId"],letter_id,payload,before,operator=actor=='admin')
         decisions = payload.get("resolutions",[])
         self._check_ownership(con,before["sourceId"],[after],decisions,[before])
@@ -2840,6 +3167,16 @@ class WorkbenchStore:
             keys = val.field_keys(list(existing.values()),before["segments"])
             body["anchors"] = [a for a in before["anchors"] if a["fieldKey"] in keys]
         else:
+            if action == "edit" and before.get("reviewStatus") in ("VERIFIED", "NOT_REQUIRED"):
+                # 已确认函的产品户不再改产品名称、产品代码和银行账号
+                old = existing[aid]
+                payload = dict(payload, productName=old.get("productName"), productCode=old.get("productCode"),
+                               bankAccount=old.get("bankAccount"))
+            if action == "edit" and before.get("reviewStatus") == "PENDING":
+                # 账号部门已有该账号时，银行账号保持原值；产品代码和产品名称随后按账号部门带入。
+                old = existing[aid]
+                if self._account_map(con, old.get("bankAccount")):
+                    payload = dict(payload, bankAccount=old.get("bankAccount"))
             item = val.account(payload,aid,keep_missing_code=action=="edit" and not existing[aid]["productCode"])
             if 'openingBank' in payload:item['openingBank']=payload['openingBank']
             existing[aid] = item
@@ -2849,6 +3186,8 @@ class WorkbenchStore:
             prior.update(changed)
             body["anchors"] = list(prior.values())
         body["accounts"] = list(existing.values())
+        if before.get("reviewStatus") == "PENDING":
+            self._apply_account_maps(con, body)
         after = self._write_group(con,before["sourceId"],lid,body,before,allow_remove=(action=="delete"),operator=actor=='admin')
         changed=actor=='admin' and (action=='add' or (action=='edit' and aid in _manual_changes(before,after,opening_ids=[aid] if 'openingBank' in payload else [])))
         declared=[aid] if changed else []

@@ -2,25 +2,34 @@
 
 const by = id => document.getElementById(id);
 const dayFields = [
-  ['department','部门'], ['productCode','产品代码'], ['investmentName','投资品名称'], ['bank','存款行'],
-  ['holder','户名'], ['account','账号'], ['openingBank','开户行'], ['rate','利率%'],
-  ['effectiveDate','生效时间'], ['maintenanceDay','利率维护日'], ['status','维护情况']
+  ['department','部门'], ['productCode','产品代码'], ['openingBank','开户行'], ['status','比对结果'], ['reason','原因']
 ];
 const quarterFields = [
-  ['department','部门'], ['productCode','产品代码'], ['account','账号'], ['openingBank','开户行'],
-  ['rate','利率%'], ['effectiveDate','生效时间'], ['bank','存款行'], ['status','是否更新']
+  ['department','部门'], ['productCode','产品代码'], ['openingBank','开户行'], ['status','比对结果'], ['reason','原因']
 ];
 const quarterNoteFields = new Set(['department','rate','effectiveDate']);
 const metrics = {
-  daily: [['total','核对明细','条'],['maintained','已维护','条'],['unmaintained','未维护','条'],['zero','零余额','条']],
-  quarter: [['accounts','范围账户','户'],['updated','已更新','户'],['notUpdated','未更新','户'],['pending','待核项','项']]
+  daily: [['total','核对明细','条'],['maintained','已维护','条'],['unmaintained','未维护','条'],['accounts','核对记录','条']],
+  quarter: [['total','核对明细','条'],['maintained','已维护','条'],['unmaintained','未维护','条'],['accounts','核对记录','条']]
 };
 const state = {tab:'daily', selectedDay:'', page:1, filters:{}, data:null, requestId:0, busy:false};
 let editing = null;
 let importing = null;
+let quarterBalancePick = null;
+let historyPick = null;
+let dialogFiles = null;
 let toastTimer;
 let recognitionTimer;
 const chinaToday = () => new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai'}).format(new Date());
+const chinaStamp = () => {
+  const parts = new Intl.DateTimeFormat('en-GB',{
+    timeZone:'Asia/Shanghai',year:'numeric',month:'2-digit',day:'2-digit',
+    hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false
+  }).formatToParts(new Date());
+  const pick = type => parts.find(part => part.type===type).value;
+  const hour = pick('hour')==='24' ? '00' : pick('hour');
+  return pick('year')+pick('month')+pick('day')+hour+pick('minute')+pick('second');
+};
 
 function make(tag, text, className) {
   const element = document.createElement(tag);
@@ -72,10 +81,12 @@ function renderMode() {
     button.classList.toggle('active',active);
     button.setAttribute('aria-pressed',String(active));
   }
+  by('uploadBalance').hidden = quarter;
   by('historyBtn').hidden = !quarter;
-  by('exportBtn').hidden = !quarter;
+  by('exportBtn').hidden = false;
   by('exportBtn').disabled = state.busy || !state.data;
   by('historyBtn').disabled = state.busy || !state.data;
+  by('uploadBalance').disabled = state.busy;
 }
 function renderMetrics(values={}) {
   const nodes = metrics[state.tab].map(([key,name,unit],i)=>{
@@ -87,36 +98,14 @@ function renderMetrics(values={}) {
   });
   by('stats').replaceChildren(...nodes);
 }
-function renderHeaders(options={}) {
+function renderHeaders() {
   const tr=make('tr');
   for (const [field,title] of fields()) {
-    const th=make('th',title,field==='status'?'balStatusColumn':undefined);
+    const th=make('th',title,field==='status'?'balStatusColumn':field==='reason'?'balReasonColumn':undefined);
     th.dataset.field=field;
     th.title=title;
-    const select=make('select');
-    select.dataset.filter=field;
-    select.setAttribute('aria-label','筛选'+title);
-    const all=make('option','全部');
-    all.value='';
-    select.append(all);
-    const chosen=state.filters[field]||'';
-    const items=(options[field]||[]).map(item=>({
-      value:string(typeof item==='object' && item!==null ? item.value : item),
-      label:string(typeof item==='object' && item!==null ? item.label ?? item.value : item)
-    }));
-    if(chosen && !items.some(item=>item.value===chosen)) items.push({value:chosen,label:chosen});
-    for(const item of items){
-      if(!item.value)continue;
-      const option=make('option',item.label);
-      option.value=item.value;
-      select.append(option);
-    }
-    select.value=chosen;
-    select.title=select.selectedOptions[0]?.textContent||'全部';
-    th.append(select);
     tr.append(th);
   }
-  if(state.tab==='quarter')tr.append(make('th','操作','balActionColumn'));
   by('balanceTable').querySelector('thead').replaceChildren(tr);
 }
 function issueText(item) {
@@ -125,17 +114,10 @@ function issueText(item) {
 }
 function statusCell(row,daily) {
   const cell=make('td',undefined,'balStatusColumn');
-  const good=row.status=== (daily?'已维护':'已更新');
-  const badge=make('span',display(row.status), 'status '+(good?'statusGood':row.status==='待核'?'statusPending':'bad'));
+  const good=row.status==='已维护';
+  const badge=make('span',display(row.status), 'status '+(good?'statusGood':'bad'));
   cell.append(badge);
-  if(daily && row.zero)cell.append(make('span','零余额','zeroBadge'));
-  const issue=issueText(row);
-  if(issue){
-    const note=make('small',daily && row.rateMismatch ? '利率不一致' : issue,'balDetail');
-    note.title=issue;
-    cell.append(note);
-  }
-  cell.title=[row.status,daily && row.zero ? '零余额' : '',issue].filter(Boolean).join(' · ');
+  cell.title=row.status||'';
   return cell;
 }
 function balanceRateLine(label, value, style) {
@@ -147,66 +129,42 @@ function resultRow(row) {
   const daily=state.tab==='daily';
   const tr=make('tr');
   tr.dataset.rowId=row.id;
-  if(daily && row.status==='已维护')tr.classList.add('maintained');
-  if(!daily && row.status==='已更新')tr.classList.add('quarterUpdated');
+  if(row.status==='已维护')tr.classList.add('maintained');
   for(const [key] of fields()){
     if(key==='status'){
       tr.append(statusCell(row,daily));
       continue;
     }
-    const cell=make('td');
-    if(key==='rate'){
-      cell.className='balRate';
-      if(daily && row.status==='未维护'){
-        const different=(row.differentFields||[]).includes('balanceRate');
-        cell.classList.add('balanceRatePair');
-        if(different)cell.classList.add('balanceRateDifference');
-        cell.append(balanceRateLine('函载',string(row.rate) ? rate(row.rate) : '未取得','balanceRateSource'),
-          balanceRateLine('余额表',string(row.balanceRate) ? rate(row.balanceRate) : '未填','balanceRateInput'));
-      }else cell.textContent=rate(row.rate);
-    }else{
-      cell.textContent=display(row[key]);
-      if(key==='effectiveDate'||key==='maintenanceDay')cell.className='dateNum';
+    if(key==='reason'){
+      const cell=make('td',display(row.reason),'balReasonColumn');
+      cell.title=cell.textContent;
+      tr.append(cell);
+      continue;
     }
-    cell.title=cell.children.length?Array.from(cell.children,part=>part.textContent).join(' · '):cell.textContent;
+    const cell=make('td');
+    cell.textContent=display(row[key]);
+    cell.title=cell.textContent;
     tr.append(cell);
-  }
-  if(!daily){
-    const button=make('button','修改','balLink');
-    button.type='button';
-    button.dataset.edit=String(row.id);
-    if(row.sourceOnly){button.disabled=true;button.title='仅保留零余额来源，无法标注账户';}
-    const action=make('td',undefined,'balActionColumn');
-    action.title=button.textContent;
-    action.append(button);
-    tr.append(action);
   }
   return tr;
 }
 function emptyRow(message) {
   const tr=make('tr'),cell=make('td',message,'balEmpty');
-  cell.colSpan=fields().length+(state.tab==='quarter'?1:0);
+  cell.colSpan=fields().length;
   tr.append(cell);
   return tr;
-}
-function periodLabel(period) {
-  if(!period)return '';
-  const range=period.start+' 至 '+period.asOf;
-  return period.preview ? range+' · 预览，结息日 '+period.settlement : range+' · 结息日 '+period.settlement;
 }
 function render(data) {
   renderMode();
   renderMetrics(data.stats);
-  renderHeaders(data.options);
+  renderHeaders();
   const rows=data.rows.map(resultRow);
   by('balanceTable').querySelector('tbody').replaceChildren(...(rows.length?rows:[emptyRow('没有符合条件的记录')]));
   const snapshot=data.snapshot;
-  const source=snapshot ? (state.tab==='quarter'?'余额快照 '+snapshot.day+' · ':'')+(snapshot.filename||snapshot.day)
-    : (state.tab==='daily'?'当日未上传余额表':'余额来源不完整');
+  const source=snapshot && state.tab!=='quarter' ? (snapshot.filename||snapshot.day) : '';
   by('dataLabel').textContent=[...new Set([source,...(data.notices||[])].filter(Boolean))].join(' · ');
   by('dataLabel').title=by('dataLabel').textContent;
-  const prefix=state.tab==='quarter'?periodLabel(data.period):'';
-  by('summary').textContent=(prefix?prefix+'　·　':'')+'共 '+data.total+' 条';
+  by('summary').textContent='共 '+data.total+' 条';
   const size=Number(data.pageSize), max=Math.max(1,Math.ceil(data.total/size));
   const pages=by('balPages');
   pages.replaceChildren();
@@ -237,7 +195,7 @@ async function refresh(reset=false) {
   }catch(e){
     if(seq!==state.requestId)return;
     state.data=null;state.busy=false;renderMode();renderMetrics();renderHeaders();
-    by('dataLabel').textContent=e.message;
+    by('dataLabel').textContent=e.message==='Failed to fetch'?'':e.message;
     table.querySelector('tbody').replaceChildren(emptyRow('未能读取核对结果'));
     by('balPages').replaceChildren();by('summary').textContent='';
   }finally{
@@ -263,13 +221,6 @@ by('modes').addEventListener('click',e=>{
   state.tab=button.dataset.mode==='quarter'?'quarter':'daily';
   resetView();
 });
-by('balanceTable').querySelector('thead').addEventListener('change',e=>{
-  const key=e.target.dataset.filter;
-  if(!key)return;
-  if(e.target.value) state.filters[key]=e.target.value;
-  else delete state.filters[key];
-  refresh(true);
-});
 by('balPages').addEventListener('click',e=>{
   const button=e.target.closest('[data-page]');
   if(!button||state.busy)return;
@@ -279,10 +230,11 @@ by('balPages').addEventListener('click',e=>{
   refresh();
 });
 by('exportBtn').addEventListener('click',async()=>{
-  if(state.tab!=='quarter'||state.busy||!state.data)return;
+  if(state.busy||!state.data)return;
   const button=by('exportBtn');button.disabled=true;
   try{
-    await workbench.download('/balance/quarter/export.xlsx?'+query(false),'季末核对_'+state.data.period.settlement+'.xlsx');
+    if(state.tab==='quarter')await workbench.download('/balance/quarter/export.xlsx?'+query(false),'季末核对_'+chinaStamp()+'.xlsx');
+    else await workbench.download('/balance/daily/export.xlsx?'+query(false),'日末核对_'+chinaStamp()+'.xlsx');
   }catch(e){toast(e.message);}
   finally{button.disabled=state.busy||!state.data;}
 });
@@ -299,6 +251,34 @@ for(const dialog of [by('uploadDialog'),by('editDialog')]){
   for(const button of dialog.querySelectorAll('[data-close]'))button.addEventListener('click',()=>closeDialog(dialog));
 }
 function nextIntent() { return crypto.randomUUID(); }
+function historyFileFor(data, day) {
+  const files=(data && data.historyFiles) || [];
+  for (let i=0;i<files.length;i+=1) {
+    if (files[i] && files[i].cutoffDate===day) return files[i];
+  }
+  return null;
+}
+function syncDeleteButtons() {
+  const balanceName=by('quarterBalanceName').textContent;
+  const historyName=by('sheetName').textContent;
+  by('deleteQuarterBalance').hidden=!balanceName || balanceName==='未选择文件';
+  by('deleteHistory').hidden=!historyName || historyName==='未选择文件';
+}
+async function syncDialogFiles() {
+  const day=by('fileDate').value;
+  if(!day)return;
+  dialogFiles=await workbench.request('/balance/state?'+new URLSearchParams({day:day,tab:'quarter',pageSize:'10'}));
+  if(!quarterBalancePick){
+    const snapshot=dialogFiles.snapshot;
+    const name=snapshot && snapshot.day===day ? snapshot.filename : '';
+    by('quarterBalanceName').textContent=name || '未选择文件';
+  }
+  if(!historyPick){
+    const file=historyFileFor(dialogFiles, day);
+    by('sheetName').textContent=file && file.filename ? file.filename : '未选择文件';
+  }
+  syncDeleteButtons();
+}
 function openHistoryImport() {
   const period=state.data?.period;
   if(!period)return;
@@ -307,18 +287,24 @@ function openHistoryImport() {
   date.removeAttribute('list');
   by('historyDates')?.remove();
   by('sheetName').textContent='未选择文件';
+  by('quarterBalanceName').textContent='未选择文件';
+  quarterBalancePick=null;
+  historyPick=null;
+  dialogFiles=null;
+  const today=chinaToday();
   date.min=period.start;
-  date.max=period.asOf < period.settlement?period.asOf:period.settlement;
+  date.max=today<period.settlement?today:period.settlement;
   const dates=[...new Set((state.data.availableDates||[]).filter(v=>typeof v==='string'&&v>=date.min&&v<=date.max))].sort();
   if(dates.length){
     const suggestions=make('datalist');suggestions.id='historyDates';
     for(const value of dates){const option=make('option');option.value=value;suggestions.append(option);}
     date.parentElement.append(suggestions);date.setAttribute('list',suggestions.id);
   }
-  date.value=dates[dates.length-1]||date.max;
-  importing={viewDay:by('asOf').value,key:nextIntent(),saving:false};
+  date.value=(today>=date.min && today<=date.max)?today:date.max;
+  importing={viewDay:by('asOf').value||today,key:nextIntent(),saving:false};
   by('fileError').textContent='';
   setSaving(by('uploadDialog'),false);
+  syncDeleteButtons();
   by('uploadDialog').showModal();
 }
 workbench.onFileChosen(by('uploadBalance'),by('balanceFile'),async file=>{
@@ -330,34 +316,130 @@ workbench.onFileChosen(by('uploadBalance'),by('balanceFile'),async file=>{
   await resetView();
   toast('已导入 '+result.rowCount+' 行余额并完成核对');
 });
-by('pickSheet').addEventListener('click',()=>by('sheetFile').click());
-by('sheetFile').addEventListener('change',()=>{
-  by('sheetName').textContent=by('sheetFile').files[0]?.name||'未选择文件';
+const fileMark = kind => kind==='balance'?'【余额表数据】':'【历史复核表】';
+const markFileError = (kind, message) => {
+  const text=String(message||'');
+  const mark=fileMark(kind);
+  return text.indexOf(mark)===0?text:mark+text;
+};
+const pickDialogFile = async (file, kind) => {
+  const nameNode=by(kind==='balance'?'quarterBalanceName':'sheetName');
+  if(kind==='balance' && !/\.(csv|xlsx?)$/i.test(file.name)){toast(markFileError(kind,'请选择 XLS、XLSX 或 CSV 文件'));return;}
+  if(kind==='history' && !/\.(csv|xlsx)$/i.test(file.name)){toast(markFileError(kind,'请选择 XLSX 或 CSV 文件'));return;}
+  try{
+    await workbench.submitFile(kind==='balance'?'/balance/quarter/validate':'/balance/history/validate',file);
+    if(kind==='balance')quarterBalancePick=file;
+    else historyPick=file;
+    nameNode.textContent=file.name;
+    by('fileError').textContent='';
+    syncDeleteButtons();
+  }catch(error){
+    if(kind==='balance')quarterBalancePick=null;
+    else historyPick=null;
+    nameNode.textContent='未选择文件';
+    syncDeleteButtons();
+    toast(markFileError(kind,error.message));
+  }
+};
+const clearDialogPick = kind => {
+  if(kind==='balance')quarterBalancePick=null;
+  else historyPick=null;
+  by(kind==='balance'?'quarterBalanceName':'sheetName').textContent='未选择文件';
   by('fileError').textContent='';
+  syncDeleteButtons();
+};
+const deleteDialogFile = async kind => {
+  const picked=kind==='balance'?quarterBalancePick:historyPick;
+  if(picked){clearDialogPick(kind);return;}
+  const day=by('fileDate').value;
+  if(!day){by('fileError').textContent='请选择日期';return;}
+  const operation=importing;
+  if(!operation||operation.saving)return;
+  operation.saving=true;setSaving(by('uploadDialog'),true);
+  by('fileError').textContent='';
+  try{
+    const route=kind==='balance'
+      ? '/balance/quarter/delete?'+new URLSearchParams({day:day})
+      : '/balance/history/delete?'+new URLSearchParams({day:day,asOf:operation.viewDay||day});
+    await workbench.request(route,{method:'POST',json:{},key:nextIntent()});
+    if(kind==='balance')quarterBalancePick=null;
+    else historyPick=null;
+    await refresh();
+    await syncDialogFiles();
+    toast(kind==='balance'?'已删除余额表数据':'已删除历史复核表');
+  }catch(error){
+    by('fileError').textContent=markFileError(kind,error.message);
+  }finally{
+    operation.saving=false;setSaving(by('uploadDialog'),false);
+  }
+};
+by('pickQuarterBalance').addEventListener('click',()=>by('quarterBalanceFile').click());
+by('quarterBalanceFile').addEventListener('change',async()=>{
+  const file=by('quarterBalanceFile').files[0];
+  by('quarterBalanceFile').value='';
+  if(file)await pickDialogFile(file,'balance');
+});
+by('pickSheet').addEventListener('click',()=>by('sheetFile').click());
+by('sheetFile').addEventListener('change',async()=>{
+  const file=by('sheetFile').files[0];
+  by('sheetFile').value='';
+  if(file)await pickDialogFile(file,'history');
 });
 by('historyBtn').addEventListener('click',openHistoryImport);
+by('deleteQuarterBalance').addEventListener('click',()=>deleteDialogFile('balance'));
+by('deleteHistory').addEventListener('click',()=>deleteDialogFile('history'));
+by('fileDate').addEventListener('change',()=>{
+  if(!importing||importing.saving)return;
+  by('fileError').textContent='';
+});
 by('uploadForm').addEventListener('change',()=>{if(importing&&!importing.saving)importing.key=nextIntent();});
 by('uploadDialog').addEventListener('close',()=>{importing=null;});
 by('uploadForm').addEventListener('submit',async e=>{
   e.preventDefault();
   const operation=importing;
   if(!operation||operation.saving)return;
-  const file=by('sheetFile').files[0];
-  if(!file){by('fileError').textContent='请选择文件';by('pickSheet').focus();return;}
-  const suffix=file.name.match(/\.[^.]+$/)?.[0].toLowerCase();
-  if(!by('sheetFile').accept.split(',').includes(suffix)){
-    by('fileError').textContent='请选择 XLSX 或 CSV 文件';
+  if(!quarterBalancePick && !historyPick){
+    const historyMissing=by('sheetName').textContent==='未选择文件';
+    const balanceShown=by('quarterBalanceName').textContent && by('quarterBalanceName').textContent!=='未选择文件';
+    by('fileError').textContent=historyMissing && balanceShown ? '【历史复核表】请选择文件' : '请选择文件';
+    by('pickQuarterBalance').focus();
     return;
   }
-  const route='/balance/history/import?'+new URLSearchParams({day:by('fileDate').value,asOf:operation.viewDay});
-  const form=new FormData();form.append('file',file,file.name);
+  const day=by('fileDate').value;
+  if(!day){by('fileError').textContent='请选择日期';return;}
   operation.saving=true;setSaving(by('uploadDialog'),true);
   by('fileError').textContent='';
   try{
-    const result=await workbench.request(route,{method:'POST',form,key:operation.key});
+    const notes=[];
+    if(quarterBalancePick && historyPick){
+      const form=new FormData();
+      form.append('balance',quarterBalancePick,quarterBalancePick.name);
+      form.append('history',historyPick,historyPick.name);
+      const route='/balance/quarter/pair?'+new URLSearchParams({day:day,asOf:operation.viewDay});
+      let result;
+      try{result=await workbench.request(route,{method:'POST',form:form,key:operation.key});}
+      catch(error){throw new Error(error.message);}
+      notes.push('已导入 '+result.balance.rowCount+' 行余额并完成核对');
+      const history=result.history||{};
+      const text=Array.isArray(history.notices)?history.notices.filter(function(v){return typeof v==='string';}).join('；'):'';
+      notes.push(text||'已导入历史复核表并完成核对');
+    }else if(quarterBalancePick){
+      let balance;
+      try{balance=await workbench.submitFile('/balance/quarter/import?'+new URLSearchParams({day:day}),quarterBalancePick);}
+      catch(error){throw new Error(markFileError('balance',error.message));}
+      notes.push('已导入 '+balance.rowCount+' 行余额并完成核对');
+    }else if(historyPick){
+      const route='/balance/history/import?'+new URLSearchParams({day:day,asOf:operation.viewDay});
+      let result;
+      try{result=await workbench.submitFile(route,historyPick);}
+      catch(error){throw new Error(markFileError('history',error.message));}
+      const text=Array.isArray(result && result.notices)?result.notices.filter(function(v){return typeof v==='string';}).join('；'):'';
+      notes.push(text||'已导入历史复核表并完成核对');
+    }
     by('uploadDialog').close();
-    const text=Array.isArray(result?.notices)?result.notices.filter(v=>typeof v==='string').join('；'):'';
-    toast(text||'已补录历史复核记录');
+    toast(notes.join('；'));
+    state.selectedDay=day;
+    by('asOf').value=day;
     await resetView();
   }catch(error){
     by('fileError').textContent=error.message;
@@ -437,5 +519,5 @@ by('editForm').addEventListener('submit',async e=>{
 });
 by('asOf').value=chinaToday();
 workbench.authenticate().then(()=>refresh(true)).catch(error=>{
-  by('dataLabel').textContent=error.message;toast(error.message);
+  by('dataLabel').textContent=error.message==='Failed to fetch'?'':error.message;toast(error.message);
 });

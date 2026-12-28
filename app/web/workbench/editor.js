@@ -23,15 +23,54 @@ function groupDraft(group) {
   value.anchors ??= [];
   return value;
 }
-function fieldMarkup(key,label,value,type='text',allowEmpty=false) {
+function confirmedFileLock(state) {
+  return state && (state.mode==='file' || state.mode==='account') && (state.review.reviewStatus==='VERIFIED' || state.review.reviewStatus==='NOT_REQUIRED');
+}
+function pendingIdentityLock(state) {
+  return state && (state.mode==='file' || state.mode==='account') && state.review.reviewStatus==='PENDING';
+}
+function mappedAccount(state, account) {
+  const opened = account && account.accountId && state && state.openedAccounts
+    ? state.openedAccounts[account.accountId]
+    : '';
+  const number = String(opened || (account && account.bankAccount) || '').trim();
+  if (!number || !state || !state.accountMaps) return null;
+  return state.accountMaps[number] || null;
+}
+function identityFieldLocked(state, account, field) {
+  if (!pendingIdentityLock(state)) return false;
+  const mapped = mappedAccount(state, account);
+  if (!mapped) return false;
+  if (field === 'bankAccount') return true;
+  if (field === 'productCode') return String(mapped.productCode || '').trim() !== '';
+  if (field === 'productName') return String(mapped.productName || '').trim() !== '';
+  return false;
+}
+function bankLocked(state, group) {
+  if (!pendingIdentityLock(state)) return false;
+  const accounts = (group && group.accounts) || [];
+  if (!accounts.length) return false;
+  const branches = [];
+  for (let i = 0; i < accounts.length; i++) {
+    const mapped = mappedAccount(state, accounts[i]);
+    const branch = mapped ? String(mapped.branch || '').trim() : '';
+    if (!branch) return false;
+    branches.push(branch);
+  }
+  return branches.every(function(branch) { return branch === branches[0]; });
+}
+function fieldMarkup(key,label,value,type='text',allowEmpty=false,locked=false) {
   return '<label>' + label + '<input ' + (allowEmpty?'':'required ') +
+    (locked?'readonly ':'') +
     'type="' + type + '" ' + (type==='number'?'min="0" step="any" ':'') + 'data-key="' + esc(key) +
     '" value="' + esc(value) + '"></label>';
 }
 function accountMarkup(account) {
+  const locked=confirmedFileLock(editor);
   return Object.entries(accountFields).map(([key,label])=>{
     const optional=key==='paymentAccount' || (key==='productCode' && editor.originallyMissingCodes.has(account.accountId));
-    return fieldMarkup(account.accountId+'.'+key,label,account[key],'text',optional);
+    const fieldLocked=key!=='paymentAccount' && (locked || identityFieldLocked(editor, account, key));
+    return fieldMarkup(account.accountId+'.'+key,label,account[key],'text',optional,fieldLocked);
   }).join('');
 }
 function renderFields() {
@@ -51,7 +90,7 @@ function renderFields() {
       html+='<label>适用组<select id="edit-group">'+state.groups.map((g,i)=>
         '<option value="'+i+'" '+(i===state.selected?'selected':'')+'>第 '+(i+1)+' 组 · '+g.accounts.length+' 户</option>').join('')+'</select></label>';
     }
-    html+=fieldMarkup('bank','银行机构（支行）',group.bank)+fieldMarkup('signedDate','落款时间',group.signedDate||'','date',true)+'<h3>文件利率段 <small>适用于全部 '+group.accounts.length+' 个产品户</small></h3>';
+    html+=fieldMarkup('bank','银行机构（支行）',group.bank,'text',false,confirmedFileLock(state)||bankLocked(state, group))+fieldMarkup('signedDate','落款时间',group.signedDate||'','date',true)+'<h3>文件利率段 <small>适用于全部 '+group.accounts.length+' 个产品户</small></h3>';
     html+=group.segments.map((s,i)=>'<div class="seg"><div class="segTop"><b>第 '+(i+1)+' 段</b><button type="button" data-remove="'+
       esc(s.segmentId)+'" '+(group.segments.length===1?'disabled':'')+'>移除</button></div>'+
       fieldMarkup(s.segmentId+'.effectiveDate','生效日期',s.effectiveDate,'date')+
@@ -102,6 +141,12 @@ function editObject(group,key) {
 function bindInput(e) {
   const key=e.target.dataset.key,state=editor,group=getGroup();
   if (!key || !group) return;
+  if(confirmedFileLock(state) && (key==='bank' || key.endsWith('.productName') || key.endsWith('.productCode') || key.endsWith('.bankAccount')))return;
+  if(pendingIdentityLock(state) && key==='bank' && bankLocked(state, group))return;
+  if(pendingIdentityLock(state) && (key.endsWith('.productName') || key.endsWith('.productCode') || key.endsWith('.bankAccount'))){
+    const edited=editObject(group,key);
+    if(identityFieldLocked(state, edited.item, edited.field))return;
+  }
   if(key==='bank')group.bank=e.target.value;
   else if(key==='signedDate')group.signedDate=e.target.value;
   else {const {item,field}=editObject(group,key); if(item)item[field]=e.target.value;}
@@ -551,7 +596,7 @@ async function openEditor(mode, group, accountId=null) {
   if(!draftRow && (group?.pendingAssignment||group?.draftOnly))mode='source';
   const state={mode,accountId,draftRow,originallyMissingCodes:new Set(),watchUpload:Boolean(group?.draftOnly&&!group.pendingAssignment&&!draftRow),groups:[],selected:group?.draftGroupIndex || 0,sourceId:group?.sourceId,filename:group?.filename||'',
     dirty:false,ready:false,saving:false,unassigned:[],savedGroups:[],resolutions:new Map(),warnings:[],autoAnchors:[],pages:new Map(),
-    clause:null,poll:null,analysisPending:Boolean(group?.analysisPending),review:group||{},activeKey:null,previewVersion:0,keys:new Map()};
+    clause:null,poll:null,analysisPending:Boolean(group?.analysisPending),review:group||{},activeKey:null,previewVersion:0,keys:new Map(),accountMaps:{},openedAccounts:{}};
   editor=state;
   el('mTitle').textContent=mode==='source'&&!group.pendingAssignment?'补全利率函':{file:'修改文件设置',account:'修改产品户',addAccount:'添加产品户',source:'确认条款归属'}[mode];
   el('modal').classList.toggle('fit', editingAccount(mode));
@@ -592,6 +637,18 @@ async function openEditor(mode, group, accountId=null) {
     }else{
       const info=await workbench.request(letterPath(group.letterId));if(!isCurrent(state))return;
       updateReview(state,info);state.analysisPending=Boolean(info.analysisPending);
+      if(info.reviewStatus==='PENDING'){
+        const mapped=await workbench.request('/account-maps');
+        if(!isCurrent(state))return;
+        state.accountMaps={};
+        (mapped.items||[]).forEach(function(item){
+          if(item && item.bankAccount)state.accountMaps[item.bankAccount]=item;
+        });
+        state.openedAccounts={};
+        (info.accounts||[]).forEach(function(item){
+          if(item && item.accountId)state.openedAccounts[item.accountId]=item.bankAccount||'';
+        });
+      }
       state.originallyMissingCodes=new Set((info.accounts||[]).filter(a=>!a.productCode).map(a=>a.accountId));
       const selected=groupDraft(info);state.sourceId=info.sourceId;state.filename=info.filename;state.groups=[selected];
       state.segmentStamp=segmentStamp(selected);

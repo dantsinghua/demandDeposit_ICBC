@@ -16,6 +16,7 @@ from .rate_workbench_import import WorkbenchError, parse_file, template_xlsx
 from .rate_workbench_store import FORMATS, WorkbenchStore, manual_accounts, manual_evidence
 from .rate_workbench_sources import agreement_disposition, recover_source_codes, seal_date_from_draft
 from . import rate_workbench_ledger as postings
+from . import rate_manual_ledger as manual_ledger
 from . import rate_workbench_copies as copies
 from . import rate_workbench_draft_rows as draft_rows
 
@@ -49,6 +50,7 @@ def initialize(con):
         if name not in have:
             con.execute('ALTER TABLE wb_import_log ADD COLUMN %s INTEGER NOT NULL DEFAULT 0' % name)
     postings.initialize(con)
+    manual_ledger.initialize(con)
 
 
 def _notice_key(bank, number, code):
@@ -262,6 +264,14 @@ def _project_letter_terms(con, workspace, letters, accounts, segments, as_of=Non
                 proof=maintained.get(a['account_id'])
                 if proof and not letter.get('original_accounts') and 'openingBank' in proof['account']:
                     a['opening_bank']=proof['account']['openingBank'] or ''
+    if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='wb_account_maps'").fetchone():
+        maps = {row['bank_account']: (row['branch'] or '').strip()
+                for row in con.execute("SELECT bank_account, branch FROM wb_account_maps WHERE workspace_id=?", (workspace,))}
+        for letter in letters:
+            for account in accounts[letter['letter_id']]:
+                branch = maps.get((account.get('bank_account') or '').strip()) or ''
+                if branch:
+                    account['opening_bank'] = branch
     _set_original_receipt_dates(letters)
     _retired_milestones(con,workspace,letters,accounts,segments,bindings,as_of)
     pending_sources = {letter['source_id'] for letter in letters if not letter.get('posting_eligible')}
@@ -999,6 +1009,7 @@ class _Comparison:
     dates: tuple = ()
     alternatives: tuple = ()
     segment_starts: tuple = ()
+    note: str = ''
 
 
 def _periods_on(slots, days):
@@ -1530,6 +1541,8 @@ def list_ledger(store, query):
         groups, stats, _ = _report(con,store.workspace,file_view=file_view)
         pending = con.execute('SELECT 1 FROM wb_drafts WHERE workspace_id=? AND pending=1 LIMIT 1',
                               (store.workspace,)).fetchone() is not None
+    # 待确认列表按账号部门盖上产品代码、户名和支行。搜索用盖上后、页面上看得到的值。
+    store.overlay_pending_ledger({'groups': groups})
     filtered = []
     seg_count, miss_count = 0,0
     for g in groups:
@@ -2335,14 +2348,12 @@ def _sync_import_ledger(con, workspace, actor, matches, mismatches, gaps, missin
 def _judge_account_rows(txs, slots, import_day, prior_match):
     """本批次的利率段只看这批交易盖没盖住。不拿历史核对结果把这次的一致改成不一致。
     有一笔生效日等于导入日，就各看各的生效日。
-    生效日全部晚于导入日时，才看这个账号以前有没有过一致。没有就记不一致；有过，才从导入日对到最早那笔生效日。"""
+    生效日全部晚于导入日时，才看这个账号以前有没有过一致，或是否已有手工台账。都没有就记不一致；有一份，才从导入日对到最早那笔生效日。"""
     dates = [tx.get('effective_date') or '' for tx in txs]
     valid = _valid_slots(slots, import_day)
     if any(day == import_day for day in dates if day and import_day):
         return [_judge_point(tx, valid) for tx in txs]
     if dates and import_day and all(day > import_day for day in dates):
-        if not prior_match:
-            return [('MISMATCH', None, ()) for _tx in txs]
         earliest = min(txs, key=lambda tx: ((tx.get('effective_date') or ''), tx.get('ordinal') or 0))
         judged = []
         for tx in txs:
@@ -2350,6 +2361,8 @@ def _judge_account_rows(txs, slots, import_day, prior_match):
                 judged.append(_judge_span(tx, valid, import_day, tx.get('effective_date') or ''))
             else:
                 judged.append(_judge_point(tx, valid))
+        if not prior_match:
+            return [('FUTURE_FIRST', slot, used) for _status, slot, used in judged]
         return judged
     documented = [slot for slot in slots if slot.get('has_origin')]
     judged = []
@@ -2384,9 +2397,9 @@ def _classify_import(letters, accounts, segments, incoming, prior_matched=()):
         staged = []
         for tx, (status, slot, used) in zip(txs, judged_rows):
             starts = tuple(item.get('start') or '' for item in used if item and item.get('start'))
-            if status in ('MATCH', 'MISMATCH', 'MISSING_TRANSACTION', 'MISSING_LETTER'):
+            if status in ('MATCH', 'MISMATCH', 'MISSING_TRANSACTION', 'MISSING_LETTER', 'FUTURE_FIRST'):
                 staged.append((tx, status, slot, used, starts))
-                if status in ('MATCH', 'MISMATCH') and slot:
+                if status in ('MATCH', 'MISMATCH', 'FUTURE_FIRST') and slot:
                     for item in used:
                         if item:
                             bound.add(item['key'])
@@ -2412,18 +2425,20 @@ def _classify_import(letters, accounts, segments, incoming, prior_matched=()):
         shown = [tx for tx in txs if tx.get('ordinal') not in failed_rows]
         actionable = [item for item in staged if item[0].get('ordinal') not in failed_rows]
         missed_segment = any(item[1] == 'MISSING_TRANSACTION' for item in actionable)
-        rate_off = any(item[1] == 'MISMATCH' for item in actionable)
+        rate_off = any(item[1] in ('MISMATCH', 'FUTURE_FIRST') for item in actionable)
         together = bool(actionable) and all(item[1] == 'MATCH' for item in actionable) and not missing_slots
         if missed_segment or rate_off:
             for tx, status, slot, used, starts in staged:
                 if status == 'MISSING_LETTER':
                     missing.append(tx)
                     continue
-                if slot and status in ('MATCH', 'MISMATCH'):
+                if slot and status in ('MATCH', 'MISMATCH', 'FUTURE_FIRST'):
                     bad = (slot.get('start'),) if slot.get('start') else ()
-                    mismatches.append(_Comparison(tx, 'MISMATCH', slot, segment_starts=bad))
+                    note = _FUTURE_FIRST_NOTE if status == 'FUTURE_FIRST' else ''
+                    mismatches.append(_Comparison(tx, 'MISMATCH', slot, segment_starts=bad, note=note))
                     continue
-                mismatches.append(_Comparison(tx, 'MISMATCH', None))
+                note = _FUTURE_FIRST_NOTE if status == 'FUTURE_FIRST' else ''
+                mismatches.append(_Comparison(tx, 'MISMATCH', None, note=note))
         else:
             for tx, status, slot, used, starts in staged:
                 if status == 'MATCH' and not together:
@@ -2466,6 +2481,9 @@ def _row_segment_starts(row):
     return [start for start in starts if start]
 
 
+_FUTURE_FIRST_NOTE = '该账号首次导入，生效时间全部晚于导入日，且此前没有一致核对或手工台账'
+
+
 def _mismatch_notices(mismatches):
     """利率对不上的交易，导入时和缺少利率段一样弹出提醒。文件仍按不一致保存。"""
     notices = []
@@ -2475,7 +2493,9 @@ def _mismatch_notices(mismatches):
         if match.slot and match.slot.get('segment'):
             letter_rate = _pct(match.slot['segment'].get('annual_rate_pct'))
         trade_rate = _pct(tx.get('annual_rate_pct'))
-        if letter_rate:
+        if (match.note or '').strip():
+            note = match.note.strip()
+        elif letter_rate:
             note = '核对结果不一致：交易利率 %s，利率函 %s' % (trade_rate, letter_rate)
         else:
             note = '核对结果不一致'
@@ -2535,14 +2555,36 @@ _REVIEW_LABEL = {
 }
 
 
-def _review_item(tx, result, note):
+def _review_letter_faces(letters, accounts):
+    """账号对应的已确认利率函。同一账号多封函时，保留先读到的那封。"""
+    faces = {}
+    for letter in letters:
+        if not _letter_ready_for_import(letter):
+            continue
+        for account in accounts[letter['letter_id']]:
+            number = (account.get('bank_account') or '').strip()
+            if not number or number in faces:
+                continue
+            faces[number] = ((letter.get('bank') or '').strip(), (account.get('product_code') or '').strip())
+    return faces
+
+
+def _review_letter_face(slot, number, faces):
+    if slot:
+        account = slot.get('account') or {}
+        letter = slot.get('letter') or {}
+        return (letter.get('bank') or '').strip(), (account.get('product_code') or '').strip()
+    return faces.get(number, ('', ''))
+
+
+def _review_item(tx, result, note, bank='', product_code=''):
     return dict(sourceRow=tx.get('ordinal'), relatedPartyType=(tx.get('related_party_type') or '').strip(),
                 account=tx.get('bank_account') or '', transactionRate=_pct(tx.get('annual_rate_pct')),
-                effectiveDate=tx.get('effective_date') or '', result=result,
-                resultLabel=_REVIEW_LABEL.get(result, result), note=note or '')
+                effectiveDate=tx.get('effective_date') or '', bank=bank or '', productCode=product_code or '',
+                result=result, resultLabel=_REVIEW_LABEL.get(result, result), note=note or '')
 
 
-def _review_rows(matches, mismatches, gaps, missing, failures):
+def _review_rows(matches, mismatches, gaps, missing, failures, letters=(), accounts=None):
     """每笔导入明细的检查情况。不一致、缺记录用来决定要不要先确认。"""
     notes = {}
     for item in failures:
@@ -2550,22 +2592,24 @@ def _review_rows(matches, mismatches, gaps, missing, failures):
         text = (item.get('note') or '').strip()
         if text and not notes.get(key):
             notes[key] = text
+    faces = _review_letter_faces(letters, accounts or {})
     rows, seen = [], set()
 
-    def add(tx, result):
+    def add(tx, result, slot=None):
         key = (tx.get('bank_account') or '', tx.get('ordinal'))
         if key in seen and key[1] is not None:
             return
         seen.add(key)
         note = notes.get(key, '') if result in ('MISMATCH', 'MISSING_TRANSACTION') else ''
-        rows.append(_review_item(tx, result, note))
+        bank, product_code = ('', '') if result == 'MISSING_LETTER' else _review_letter_face(slot, key[0], faces)
+        rows.append(_review_item(tx, result, note, bank, product_code))
 
     for match in matches:
-        add(match.tx, 'MATCH')
+        add(match.tx, 'MATCH', match.slot)
     for match in mismatches:
-        add(match.tx, 'MISMATCH')
+        add(match.tx, 'MISMATCH', match.slot)
     for match in gaps:
-        add(match.tx, 'MISSING_TRANSACTION')
+        add(match.tx, 'MISSING_TRANSACTION', match.slot)
     for tx in missing:
         add(tx, 'MISSING_LETTER')
     for item in failures:
@@ -2574,9 +2618,10 @@ def _review_rows(matches, mismatches, gaps, missing, failures):
             continue
         seen.add(key)
         kind = item.get('kind') or ''
+        bank, product_code = faces.get(item.get('account') or '', ('', ''))
         rows.append(dict(sourceRow=item.get('sourceRow'), relatedPartyType=(item.get('relatedPartyType') or '').strip(),
                          account=item.get('account') or '', transactionRate=item.get('transactionRate') or '',
-                         effectiveDate=item.get('effectiveDate') or '', result=kind,
+                         effectiveDate=item.get('effectiveDate') or '', bank=bank, productCode=product_code, result=kind,
                          resultLabel=_REVIEW_LABEL.get(kind, item.get('reason') or '未核对'),
                          note=item.get('note') or ''))
     rows.sort(key=lambda item: ((item.get('sourceRow') is None), item.get('sourceRow') or 0, item.get('account') or ''))
@@ -2771,6 +2816,7 @@ def import_transactions(store, filename, raw, key, actor, *, now=None, replace_m
                           legacy_document_id=batch, business_day=day)
                 incoming[tx['bank_account']].append(tx)
             prior = _accounts_with_prior_match(con, store.workspace, day)
+            prior.update(manual_ledger.accounts_on(con, store.workspace, day))
             failures, matches, missing, mismatches, gaps, withheld = _classify_import(
                 letters, accounts, segments, incoming, prior)
             matches, mismatches, gaps = _collapse_same_batch(matches, mismatches, gaps)
@@ -2779,7 +2825,7 @@ def import_transactions(store, filename, raw, key, actor, *, now=None, replace_m
             failures.sort(key=lambda item: ((item.get('sourceRow') is None), item.get('sourceRow') or 0, item.get('account') or ''))
             # 账号里有不一致或缺记录时先给用户看检查情况，确认前不写入。
             if (mismatches or gaps) and not ack_partial:
-                checks = _review_rows(matches, mismatches, gaps, missing, failures)
+                checks = _review_rows(matches, mismatches, gaps, missing, failures, letters, accounts)
                 return dict(needsPartialConfirm=True, needsConfirm=False, filename=filename, businessDay=day,
                             importedRows=len(parsed), appliedRows=0, matchedRows=len(matches),
                             missingLetterRows=len(missing), mismatchRows=len(mismatches),

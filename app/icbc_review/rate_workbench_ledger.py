@@ -8,8 +8,9 @@ import sqlite3
 from .rate_domain import bank_key, display_product_name
 from .rate_operations import fingerprint, save
 from .rate_operations_api import select
-from .rate_operations_files import REPORTS
+from .rate_operations_files import FIELDS, FORMAL_HEADERS
 from .rate_workbench_import import WorkbenchError, tabular_xlsx
+from . import rate_manual_ledger as manual_ledger
 
 
 def initialize(con):
@@ -255,19 +256,77 @@ def _latest_maintenance_rows(rows):
     return kept
 
 
-def success_ledger(store,operations,query,*,export=False,consistent=None):
-    deliver(store,operations)
-    history = query.get('history','')
-    rows = operations.ledger(history=history=='1' or history==['1'])
+def _row_import_mark(row):
+    if row.get('data_source') == manual_ledger.SOURCE_MANUAL:
+        return row.get('imported_at') or '', row.get('batch_id') or ''
+    batch, stamp = _row_import(row)
+    return stamp, batch
+
+
+def _latest_maintenance_day_rows(rows):
+    """同一账号只留最新利率维护日。维护日相同，只留最后一次导入。"""
+    latest_day = {}
+    for row in rows:
+        account = (row.get('account') or '').strip()
+        day = (row.get('business_date') or '').replace('-', '')
+        if account and (account not in latest_day or day > latest_day[account]):
+            latest_day[account] = day
+    latest_import = {}
+    for row in rows:
+        account = (row.get('account') or '').strip()
+        day = (row.get('business_date') or '').replace('-', '')
+        if not account or day != latest_day.get(account):
+            continue
+        mark = _row_import_mark(row)
+        if account not in latest_import or mark > latest_import[account]:
+            latest_import[account] = mark
+    kept = []
+    for row in rows:
+        account = (row.get('account') or '').strip()
+        day = (row.get('business_date') or '').replace('-', '')
+        if not account:
+            kept.append(row)
+            continue
+        if day == latest_day.get(account) and _row_import_mark(row) == latest_import.get(account):
+            kept.append(row)
+    return kept
+
+
+def latest_success_rows(store, operations, *, history=False, consistent=None):
+    """成功台账每个账号的最新数据。系统台账和手工台账合在一起，和导出是同一批。"""
+    deliver(store, operations)
+    rows = operations.ledger(history=history)
     if consistent is not None:
         rows = [row for row in rows if _ledger_still_consistent(row, consistent)]
     rows = _latest_maintenance_rows(rows)
-    # The original rows and frozen department remain intact. Emit the agreed
-    # nine columns from a separate read projection, including old records.
-    values = [dict(r,department='',institution_display=r['institution'],
-                   holder=display_product_name(r.get('holder'),r.get('product_code'))) for r in rows]
+    # The original rows stay frozen. Emit the agreed nine columns from a
+    # separate read projection, overlaying the current account-department map.
+    maps = {item['bankAccount']: item for item in store.account_maps()['items']}
+    values = []
+    for row in rows:
+        mapped = maps.get((row.get('account') or '').strip()) or {}
+        code = (mapped.get('productCode') or '').strip() or row.get('product_code')
+        name = (mapped.get('productName') or '').strip() or row.get('holder')
+        branch = (mapped.get('branch') or '').strip()
+        department = (mapped.get('department') or '').strip()
+        values.append(dict(row,
+                           department=department,
+                           product_code=code,
+                           holder=display_product_name(name, code),
+                           opening_bank=branch or row.get('opening_bank'),
+                           institution=branch or row.get('institution'),
+                           institution_display=branch or row.get('institution_display') or row.get('institution'),
+                           data_source=manual_ledger.SOURCE_SYSTEM))
+    values.extend(manual_ledger.projected_rows(store, maps))
+    return _latest_maintenance_day_rows(values)
+
+
+def success_ledger(store,operations,query,*,export=False,consistent=None):
+    history = query.get('history','')
+    values = latest_success_rows(store, operations, history=history=='1' or history==['1'], consistent=consistent)
     filtered = select(values,query,export=export)
     if not export:
         return filtered
-    headers, fields = REPORTS['ledger']
+    headers = ('利率维护日', '部门', *FORMAL_HEADERS, '数据来源')
+    fields = ('business_date', *FIELDS, 'data_source')
     return tabular_xlsx(headers,(tuple(row.get(k) for k in fields) for row in filtered))
