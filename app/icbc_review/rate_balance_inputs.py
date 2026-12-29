@@ -29,7 +29,7 @@ BALANCE_FIELDS = {
     'investmentType': ('投资品类型','投资品种类型'),
     'accruedInterest': ('应计利息余额(元)','应计利息余额','应计利息(元)'),
 }
-REQUIRED = ('department','productCode','investmentName')
+REQUIRED = ('productCode','investmentName')
 HISTORY_FIELDS = {
     'department': BALANCE_FIELDS['department'],
     'productCode': BALANCE_FIELDS['productCode'],
@@ -326,15 +326,20 @@ def parse_history(raw,filename):
         if field in preferred_cols:cols[field]=preferred_cols[field]
         elif field in fallback_cols:cols[field]=fallback_cols[field]
     for field in HISTORY_FIELDS:
+        if field=='department':continue
         if field not in cols:bad('INVALID_HEADER','缺少必需列',1,HISTORY_REQUIRED[field])
     output=[]
     for n,cells in records:
         item=dict(sheet=sheet,sourceRow=n)
         for field in HISTORY_FIELDS:
+            if field not in cols:
+                item[field]=''
+                continue
             i=cols[field];cell=cells[i];col=headers[i]
             cell=(strip_balance_mark(cell[0]),*cell[1:])
-            item[field]=strip_balance_mark(_text(cell,n,col,required=True)).strip()
-            if not item[field]:bad('INVALID_ROW','必填字段为空',n,col)
+            required=field!='department'
+            item[field]=strip_balance_mark(_text(cell,n,col,required=required)).strip()
+            if required and not item[field]:bad('INVALID_ROW','必填字段为空',n,col)
         output.append(item)
     if not output:bad('NO_VALID_ROWS','历史表没有有效数据行')
     return output

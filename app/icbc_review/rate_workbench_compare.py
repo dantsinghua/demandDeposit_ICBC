@@ -1483,7 +1483,24 @@ def _report(con, workspace, *, file_view=False):
             rows = item['rows']
             mismatch_count += len({r['segmentId'] for r in rows if r.get('numericResult',r['result'])=='MISMATCH'})
             missing_count += len({r['segmentId'] for r in rows if r.get('numericResult',r['result'])=='MISSING_TRANSACTION'})
-    stats = dict(letterCount=len({g.get('fileKey',g['sourceId']) for _,g in real}),accountCount=account_count,
+    effective_files=set()
+    effective_accounts=set()
+    for _,doc in real:
+        if doc.get('kind')!='LETTER' or doc.get('draftOnly'):
+            continue
+        if doc.get('reviewStatus') not in ('VERIFIED','NOT_REQUIRED'):
+            continue
+        if not doc.get('segments'):
+            continue
+        effective_files.add(doc.get('fileKey') or doc.get('sourceId') or doc.get('letterId'))
+        for item in doc.get('accounts') or []:
+            if not item.get('rows'):
+                continue
+            account=item.get('account') or {}
+            key=(account.get('bankAccount') or '').strip() or (account.get('productCode') or '').strip() or account.get('accountId')
+            if key:
+                effective_accounts.add(key)
+    stats = dict(letterCount=len(effective_files),accountCount=len(effective_accounts),
                  mismatchSegmentCount=mismatch_count,missingTransactionCount=missing_count)
     return groups, stats, taken
 

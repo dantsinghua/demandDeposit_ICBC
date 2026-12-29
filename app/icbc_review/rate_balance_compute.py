@@ -45,6 +45,7 @@ def number_equal(a,b):
 CHECK_OK='已维护'
 CHECK_FAIL='未维护'
 CHECK_REASON='当天台账未维护该产品户'
+CHECK_OPENING='开户行与台账不一致'
 
 
 def compact_text(value):
@@ -78,10 +79,9 @@ def opening_incomplete(left,right):
 
 
 def ledger_covers(ledger,department,product,opening):
-    dept,code=compact_text(department),compact_text(product)
-    if not dept or not code:return False
+    code=compact_text(product)
+    if not code:return False
     for row in ledger:
-        if compact_text(row.get('department'))!=dept:continue
         if compact_text(row.get('product_code'))!=code:continue
         if opening_incomplete(opening,row.get('opening_bank') or row.get('institution')):
             return True
@@ -94,24 +94,20 @@ def _ledger_opening(row):
 
 def _missing_ledger_fields(row):
     missing=[]
-    if not compact_text(row.get('department')):missing.append('部门')
     if not compact_text(row.get('product_code')):missing.append('产品代码')
     if not compact_text(_ledger_opening(row)):missing.append('开户行')
     return missing
 
 
 def _same_ledger_product(row,department,product,opening):
-    """同一产品户只看部门、产品代码、开户行。银行账号不参与比对。"""
-    dept,code=compact_text(department),compact_text(product)
-    row_dept=compact_text(row.get('department')) or compact_text(row.get('match_department'))
+    """同一产品户只看产品代码、开户行。银行账号和部门不参与比对。"""
+    code=compact_text(product)
     row_code=compact_text(row.get('product_code')) or compact_text(row.get('match_product_code'))
     row_open=_ledger_opening(row) or row.get('match_opening') or ''
     if row_code and code and row_code!=code:return False
-    if row_dept and dept and row_dept!=dept:return False
     if compact_text(row_open) and opening and not opening_incomplete(opening,row_open):return False
     hits=0
     if row_code and code and row_code==code:hits+=1
-    if row_dept and dept and row_dept==dept:hits+=1
     if compact_text(row_open) and opening and opening_incomplete(opening,row_open):hits+=1
     return hits>0
 
@@ -135,6 +131,9 @@ def check_status(department,product,opening,ledger,letter_codes=None):
         return CHECK_OK,''
     missing=_missing_field_reason(department,product,opening,ledger)
     if missing:return CHECK_FAIL,missing
+    code=compact_text(product)
+    if code and any(compact_text(row.get('product_code'))==code for row in ledger):
+        return CHECK_FAIL,CHECK_OPENING
     return CHECK_FAIL,CHECK_REASON
 
 

@@ -690,7 +690,7 @@ function drawAccountMaps() {
     '<td class="rowops"><button type="button" data-act="save-map">保存</button>' +
     (row.unlinked ? '<button type="button" data-act="del-map">删除</button>' : '') + '</td></tr>').join('') ||
     '<tr><td colspan="8" class="empty">确认利率函后，这里会按产品户列出维护关系</td></tr>';
-  el('accountMapsRange').textContent = '共 ' + rows.length + ' 个产品户';
+  el('accountMapsRange').textContent = rows.length + '个银行账号';
   const nums = Array.from({length: pages}, (_, i) => '<button type="button" class="' + (accountMapsPage === i + 1 ? 'active' : '') + '" data-map-page="' + (i + 1) + '">' + (i + 1) + '</button>').join('');
   el('accountMapsPager').innerHTML = '<button type="button" data-map-page="prev"' + (accountMapsPage <= 1 ? ' disabled' : '') + '>‹</button>' + nums +
     '<button type="button" data-map-page="next"' + (accountMapsPage >= pages ? ' disabled' : '') + '>›</button>';
@@ -707,7 +707,7 @@ function draw() {
   if (!ledger) return;
   const s = ledger.statistics;
   const counts = [s.letterCount,s.accountCount,s.mismatchSegmentCount,s.missingTransactionCount];
-  el('stats').innerHTML=['上传利率函','识别产品户','有差异利率段','交易表缺失'].map((label,i)=>
+  el('stats').innerHTML=['生效利率函','识别产品户','有差异利率段','交易表缺失'].map((label,i)=>
     '<div class="metric"><label><span class="ico">'+['▦','✓','≠','◷'][i]+'</span>'+label+'</label><b>'+counts[i]+'</b><small>'+['份','户','段','段'][i]+'</small></div>').join('');
   const letters = pageTab === 'letters';
   const review = pageTab === 'review';
@@ -973,6 +973,82 @@ el('accountMapsExport').addEventListener('click', async () => {
   try { await workbench.download('/account-maps/export.xlsx', '账号部门_' + chinaStamp() + '.xlsx'); }
   catch (error) { toast(error.message); }
   finally { button.disabled = false; }
+});
+const askMapImport = changes => {
+  const body = el('mapImportConfirmBody');
+  body.textContent = '';
+  const scroll = document.createElement('div');
+  scroll.className = 'failScroll';
+  const table = document.createElement('table');
+  const head = document.createElement('thead');
+  const headRow = document.createElement('tr');
+  ['银行账号', '变动项', '原值', '改后值'].forEach(name => {
+    const cell = document.createElement('th');
+    cell.scope = 'col';
+    cell.textContent = name;
+    headRow.appendChild(cell);
+  });
+  head.appendChild(headRow);
+  const rows = document.createElement('tbody');
+  changes.forEach(item => {
+    (item.fields || []).forEach(field => {
+      const row = document.createElement('tr');
+      [item.bankAccount || '', field.label || '', field.before || '—', field.after || '—'].forEach(value => {
+        const cell = document.createElement('td');
+        cell.textContent = value;
+        row.appendChild(cell);
+      });
+      rows.appendChild(row);
+    });
+  });
+  table.append(head, rows);
+  scroll.appendChild(table);
+  body.appendChild(scroll);
+  el('mapImportConfirmCount').textContent = '共 ' + changes.length + ' 个银行账号有变动';
+  const dialog = el('mapImportConfirm');
+  dialog.returnValue = '';
+  dialog.showModal();
+  return new Promise(resolve => {
+    const done = () => {
+      dialog.removeEventListener('close', done);
+      resolve(dialog.returnValue === 'yes' ? 'yes' : null);
+    };
+    dialog.addEventListener('close', done);
+  });
+};
+el('accountMapsImport').addEventListener('click', () => el('accountMapsFile').click());
+el('accountMapsFile').addEventListener('change', async () => {
+  const input = el('accountMapsFile');
+  const file = input.files[0];
+  if (!file || input.disabled) return;
+  input.disabled = true;
+  el('accountMapsImport').disabled = true;
+  try {
+    const preview = await workbench.submitFile('/account-maps/preview', file);
+    const changes = preview.changes || [];
+    if (!changes.length) {
+      toast('明细没有变动');
+      return;
+    }
+    const choice = await askMapImport(changes);
+    if (choice !== 'yes') return;
+    const result = await workbench.request('/account-maps/import', {
+      method: 'POST',
+      json: {changes: changes},
+      key: crypto.randomUUID()
+    });
+    toast('已更新 ' + String(Number(result.updated) || 0) + ' 个银行账号的产品代码、产品名称、部门');
+    const mapped = await workbench.request('/account-maps');
+    accountMaps = mapped.items || [];
+    drawAccountMaps();
+    await refresh(pageNumber);
+  } catch (error) {
+    toast(error.message);
+  } finally {
+    input.disabled = false;
+    input.value = '';
+    el('accountMapsImport').disabled = false;
+  }
 });
 el('close-accountMaps').addEventListener('click', () => el('accountMaps').close());
 el('accountMapsSearch').addEventListener('input', () => { accountMapsPage = 1; drawAccountMaps(); });

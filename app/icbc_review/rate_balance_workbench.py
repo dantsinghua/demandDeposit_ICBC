@@ -10,7 +10,7 @@ from pathlib import Path
 import unicodedata
 import uuid
 
-from .rate_balance_compute import (CHECK_REASON,LOCAL,account_index,check_status,currency_key,daily_rows,fingerprint,iso,known_by,
+from .rate_balance_compute import (CHECK_REASON,LOCAL,account_index,check_status,compact_text,currency_key,daily_rows,fingerprint,iso,known_by,
                                   ledger_asof,number_equal,quarter_rows)
 from .rate_balance_inputs import strip_balance_mark
 from .rate_domain import bank_key
@@ -27,7 +27,7 @@ QHEADERS=('部门','产品代码','账号','开户行','利率%','生效时间',
 FILTERS=('department','productCode','openingBank','status','reason')
 CHECK_HEADERS=('部门','产品代码','开户行','比对结果','原因')
 CHECK_FIELDS=('department','productCode','openingBank','status','reason')
-RULE='balance-daily-quarter-20261228.5'
+RULE='balance-daily-quarter-20261229.4'
 TARGET_TYPES={'同业存款','活期存款','同业活期存款','活期同业存款','同业存款(活期)','同业存款-活期'}
 
 
@@ -661,6 +661,15 @@ class BalanceWorkbench:
                                  status='',issue='',source='history',sourceRow=line.get('source_row') or seq))
         return rows
 
+    def _map_branches_by_product(self):
+        branches={}
+        for item in self.store.account_maps()['items']:
+            code=compact_text(item.get('productCode'))
+            branch=(item.get('branch') or '').strip()
+            if code and branch:
+                branches.setdefault(code,set()).add(branch)
+        return branches
+
     def _ledger_match_rows(self,wb,ledger):
         maps={item['bankAccount']: item for item in self.store.account_maps()['items']}
         letters={}
@@ -685,10 +694,13 @@ class BalanceWorkbench:
 
     def _check_rows(self,wb,items,ledger,letter_codes):
         ledger=self._ledger_match_rows(wb,ledger)
+        branches=self._map_branches_by_product()
         output=[]
         for item in items:
             row=dict(item)
             row['status'],row['reason']=check_status(row.get('department'),row.get('productCode'),row.get('openingBank'),ledger,letter_codes)
+            found=sorted(branches.get(compact_text(row.get('productCode'))) or ())
+            row['openingBank']='、'.join(found)
             output.append(row)
         return output
 

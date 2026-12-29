@@ -141,7 +141,7 @@ class WorkbenchHttp:
         key=headers.get('idempotency-key','')
         if parts[0] == 'balance':
             return self.balance_request(method, parts[1:], headers, body, query, actor, key)
-        if method=='POST' and (parts in (['sources'],['letters'],['transactions','import'],['ledger','manual-import'],['ledger','manual-preview']) or (len(parts)==3 and parts[2] in ('accounts','overwrite'))):
+        if method=='POST' and (parts in (['sources'],['letters'],['transactions','import'],['ledger','manual-import'],['ledger','manual-preview'],['account-maps','preview'],['account-maps','import']) or (len(parts)==3 and parts[2] in ('accounts','overwrite'))):
             if not 1<=len(key)<=200 or not key.isprintable():
                 raise RequestError(400,'IDEMPOTENCY_REQUIRED','写入操作缺少有效的幂等键')
         if parts==['ledger'] and method=='GET':
@@ -152,6 +152,11 @@ class WorkbenchHttp:
             stamp=datetime.fromtimestamp(self.app.clock(),timezone(timedelta(hours=8))).strftime('%Y%m%d%H%M%S')
             return response(200,self.store.export_account_maps(),MIME_XLSX,
                             {'Content-Disposition':content_disposition('账号部门_'+stamp+'.xlsx')})
+        if parts==['account-maps','preview'] and method=='POST':
+            name,data=read_file(headers.get('content-type',''),body)
+            return response(200,self.store.preview_account_map_import(name,data))
+        if parts==['account-maps','import'] and method=='POST':
+            return response(200,self.store.import_account_map_changes(read_json(headers,body),actor=actor))
         if parts==['account-maps'] and method=='PUT':
             if not 1<=len(key)<=200 or not key.isprintable():
                 raise RequestError(400,'IDEMPOTENCY_REQUIRED','写入操作缺少有效的幂等键')

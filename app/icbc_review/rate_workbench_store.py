@@ -471,6 +471,68 @@ class WorkbenchStore:
                          item["branch"], item["department"], "未关联" if item["unlinked"] else "已关联"))
         return tabular_xlsx(headers, rows)
 
+    def preview_account_map_import(self, filename, data):
+        from .rate_account_map_import import parse_account_map_file
+        parsed = parse_account_map_file(data, filename)
+        current = {item["bankAccount"]: item for item in self.account_maps()["items"]}
+        changes = []
+        unknown = []
+        for row in parsed:
+            item = current.get(row["bankAccount"])
+            if not item:
+                unknown.append(dict(row=row["sourceRow"], field="银行账号", reason="银行账号不在当前账号部门中"))
+                continue
+            fields = []
+            for key, label in (("productCode", "产品代码"), ("productName", "产品名称"), ("department", "部门")):
+                before = (item.get(key) or "").strip()
+                after = row[key]
+                if before != after:
+                    fields.append(dict(field=key, label=label, before=before, after=after))
+            if fields:
+                changes.append(dict(bankAccount=row["bankAccount"], version=item["version"],
+                                    productCode=row["productCode"], productName=row["productName"],
+                                    department=row["department"], fields=fields))
+        if unknown:
+            raise WorkbenchError(422, "UNKNOWN_ACCOUNT", "明细中有当前账号部门没有的银行账号", unknown)
+        return dict(changes=changes, changeCount=len(changes))
+
+    def import_account_map_changes(self, payload, *, actor):
+        if not isinstance(payload, dict) or not isinstance(payload.get("changes"), list) or not payload["changes"]:
+            val.invalid("没有需要更新的变动", "changes")
+        updated = []
+        with self.connection(True) as con:
+            for item in payload["changes"]:
+                if not isinstance(item, dict):
+                    val.invalid("变动记录必须为对象", "changes")
+                number = val.text(item.get("bankAccount"), "bankAccount")
+                code = val.text(item.get("productCode"), "productCode") if item.get("productCode") else ""
+                name = val.text(item.get("productName"), "productName") if item.get("productName") else ""
+                department = val.text(item.get("department"), "department") if item.get("department") else ""
+                missing = [label for value, label in ((code, "产品代码"), (name, "产品名称"), (department, "部门")) if not value]
+                if missing:
+                    val.invalid("、".join(missing) + "不能为空", "accountMap")
+                before = self._account_map(con, number)
+                if not before:
+                    not_found()
+                version = item.get("version")
+                if version != before["version"]:
+                    conflict("维护关系已变更，请重新导入")
+                branch = (before["branch"] or "").strip()
+                if not branch:
+                    val.invalid("支行不能为空", "accountMap")
+                if ((before["product_code"] or "").strip() == code
+                        and (before["product_name"] or "").strip() == name
+                        and (before["department"] or "").strip() == department):
+                    continue
+                con.execute("""UPDATE wb_account_maps SET product_code=?,product_name=?,branch=?,department=?,version=version+1,updated_at=?
+                               WHERE workspace_id=? AND bank_account=?""",
+                            (code, name, branch, department, utcnow(), self.workspace, number))
+                self._sync_account_map(con, number, code, name, branch, actor)
+                after = self._account_map(con, number)
+                self.audit(con, actor, "saveAccountMap", number, dict(before), dict(after))
+                updated.append(number)
+        return dict(updated=len(updated), bankAccounts=updated)
+
     def save_account_map(self, payload, *, actor):
         if not isinstance(payload, dict):
             val.invalid("维护关系必须为对象", "accountMap")
