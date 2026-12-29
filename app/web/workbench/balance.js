@@ -298,8 +298,8 @@ function openHistoryImport() {
   historyPick=null;
   dialogFiles=null;
   const today=chinaToday();
-  date.min=period.start;
-  date.max=today<period.settlement?today:period.settlement;
+  date.min=today;
+  date.max=today;
   const dates=[...new Set((state.data.availableDates||[]).filter(v=>typeof v==='string'&&v>=date.min&&v<=date.max))].sort();
   if(dates.length){
     const suggestions=make('datalist');suggestions.id='historyDates';
@@ -366,7 +366,7 @@ const deleteDialogFile = async kind => {
   try{
     const route=kind==='balance'
       ? '/balance/quarter/delete?'+new URLSearchParams({day:day})
-      : '/balance/history/delete?'+new URLSearchParams({day:day,asOf:operation.viewDay||day});
+      : '/balance/history/delete?'+new URLSearchParams({day:day,asOf:day});
     await workbench.request(route,{method:'POST',json:{},key:nextIntent()});
     if(kind==='balance')quarterBalancePick=null;
     else historyPick=null;
@@ -421,7 +421,7 @@ by('uploadForm').addEventListener('submit',async e=>{
       const form=new FormData();
       form.append('balance',quarterBalancePick,quarterBalancePick.name);
       form.append('history',historyPick,historyPick.name);
-      const route='/balance/quarter/pair?'+new URLSearchParams({day:day,asOf:operation.viewDay});
+      const route='/balance/quarter/pair?'+new URLSearchParams({day:day,asOf:day});
       let result;
       try{result=await workbench.request(route,{method:'POST',form:form,key:operation.key});}
       catch(error){throw new Error(error.message);}
@@ -435,7 +435,7 @@ by('uploadForm').addEventListener('submit',async e=>{
       catch(error){throw new Error(markFileError('balance',error.message));}
       notes.push('已导入 '+balance.rowCount+' 行余额并完成核对');
     }else if(historyPick){
-      const route='/balance/history/import?'+new URLSearchParams({day:day,asOf:operation.viewDay});
+      const route='/balance/history/import?'+new URLSearchParams({day:day,asOf:day});
       let result;
       try{result=await workbench.submitFile(route,historyPick);}
       catch(error){throw new Error(markFileError('history',error.message));}

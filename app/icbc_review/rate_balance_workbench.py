@@ -27,7 +27,7 @@ QHEADERS=('部门','产品代码','账号','开户行','利率%','生效时间',
 FILTERS=('department','productCode','openingBank','status','reason')
 CHECK_HEADERS=('部门','产品代码','开户行','比对结果','原因')
 CHECK_FIELDS=('department','productCode','openingBank','status','reason')
-RULE='balance-daily-quarter-20261229.4'
+RULE='balance-daily-quarter-20261229.5'
 TARGET_TYPES={'同业存款','活期存款','同业活期存款','活期同业存款','同业存款(活期)','同业存款-活期'}
 
 
@@ -52,6 +52,11 @@ def natural(day):
         if not isinstance(day,str):raise ValueError()
         return date.fromisoformat(iso(day)).isoformat()
     except ValueError:error('请输入有效的自然日',422,'INVALID_DATE')
+
+
+def history_asof(day, as_of):
+    asof=natural(as_of or day)
+    return day if asof<day else asof
 
 
 def period_for(day):
@@ -181,14 +186,17 @@ class BalanceWorkbench:
         today=received.date().isoformat()
         day=natural(day) if quarter else today
         if quarter and day>today:error('核对日不能晚于今日')
+        if quarter and day<today:error('历史核对日的结果已固定，不能再导入')
         filename=small_text(Path(filename).name,'文件名',250)
         sha=hashlib.sha256(data).hexdigest()
         # Validate the complete input before a snapshot pointer can be replaced.
         parsed=parse_balance(data,filename)
         if not parsed:error('没有可采用的余额源行')
         with self.operations.connection(True) as op:
-            return self._idempotent(op,'import-quarter-balance' if quarter else 'import-balance',key,[day,filename,sha],
+            result=self._idempotent(op,'import-quarter-balance' if quarter else 'import-balance',key,[day,filename,sha],
                                     lambda:self._commit_balance(op,day,filename,data,sha,parsed,received,actor,quarter))
+        self._refresh_day(day,'quarter' if quarter else 'daily')
+        return result
 
     def _commit_balance(self,op,day,filename,data,sha,parsed,received,actor,quarter):
         table='quarter_balances' if quarter else 'balances'
@@ -222,13 +230,16 @@ class BalanceWorkbench:
         day=natural(day)
         today=nstamp(self.clock()).date().isoformat()
         if day>today:error('核对日不能晚于今日')
+        if day<today:error('历史核对日的结果已固定，不能再删除')
         with self.operations.connection(True) as op:
             def write():
                 prior=self._quarter_snapshot_record(op,day)
                 if not prior:error('当天没有可删除的余额表数据',404,'NOT_FOUND')
                 op.execute('DELETE FROM quarter_balances WHERE day=?',(day.replace('-',''),))
                 return dict(day=day,filename=prior['filename'],deleted=True,actor=actor)
-            return self._idempotent(op,'delete-quarter-balance',key,[day],write)
+            result=self._idempotent(op,'delete-quarter-balance',key,[day],write)
+        self._refresh_day(day,'quarter')
+        return result
 
     def _old_types(self,op,snapshot):
         # The first release filled a missing type with 同业存款. Recover the real value
@@ -376,19 +387,26 @@ class BalanceWorkbench:
         return dict(id=ident,version=obj['version'],sequence=obj['sequence'],status=obj['status'],rowCount=len(items),**counts)
 
     def import_history(self,day,filename,data,*,actor,key,confirmed=True,as_of=None):
-        day=natural(day);asof=natural(as_of or day);filename=small_text(Path(filename).name,'文件名',250)
+        day=natural(day);asof=history_asof(day,as_of)
+        today=nstamp(self.clock()).date().isoformat()
+        if day>today:error('核对日不能晚于今日')
+        if day<today:error('历史核对日的结果已固定，不能再导入')
+        filename=small_text(Path(filename).name,'文件名',250)
         if confirmed is not True:error('提交历史补录须明确确认')
         sha=hashlib.sha256(data).hexdigest()
         with self._snapshot() as (wb,op):
-            return self._idempotent(op,'import-history',key,[day,asof,filename,sha],
+            result=self._idempotent(op,'import-history',key,[day,asof,filename,sha],
                     lambda:self._history_save(wb,op,day,asof,filename,data,actor,True))
+        self._refresh_day(day,'quarter')
+        return result
 
     def import_quarter_pair(self,day,balance_name,balance_data,history_name,history_data,*,received_at,actor,key,as_of=None):
         from .rate_balance_inputs import parse_balance, parse_history
         received=nstamp(received_at)
         today=received.date().isoformat()
-        day=natural(day);asof=natural(as_of or day)
+        day=natural(day);asof=history_asof(day,as_of)
         if day>today:error('核对日不能晚于今日')
+        if day<today:error('历史核对日的结果已固定，不能再导入')
         balance_name=small_text(Path(balance_name).name,'文件名',250)
         history_name=small_text(Path(history_name).name,'文件名',250)
         try:
@@ -411,10 +429,14 @@ class BalanceWorkbench:
                 except WorkbenchError as exc:
                     error('【历史复核表】'+exc.message,exc.status,exc.code,exc.details)
                 return dict(balance=balance,history=history)
-            return self._idempotent(op,'import-quarter-pair',key,[day,asof,balance_name,balance_sha,history_name,history_sha],write)
+            result=self._idempotent(op,'import-quarter-pair',key,[day,asof,balance_name,balance_sha,history_name,history_sha],write)
+        self._refresh_day(day,'quarter')
+        return result
 
     def delete_history(self,day,*,actor,key,as_of=None):
-        day=natural(day);asof=natural(as_of or day)
+        day=natural(day);asof=history_asof(day,as_of)
+        today=nstamp(self.clock()).date().isoformat()
+        if day<today:error('历史核对日的结果已固定，不能再删除')
         with self._snapshot() as (wb,op):
             def write():
                 period=period_for(asof)
@@ -424,10 +446,14 @@ class BalanceWorkbench:
                      year=period['year'],quarter=period['quarter'],cutoffDate=day,importId=None,sequence=prior.get('sequence',1),
                      previousId=prior['id'],deleted=True,at=self._time(),actor=actor))
                 return dict(day=day,filename=prior['filename'],deleted=True)
-            return self._idempotent(op,'delete-history',key,[day,asof],write)
+            result=self._idempotent(op,'delete-history',key,[day,asof],write)
+        self._refresh_day(day,'quarter')
+        return result
 
     def preview_history(self,day,filename,data,*,actor,key,as_of=None):
-        day=natural(day);asof=natural(as_of or day);sha=hashlib.sha256(data).hexdigest()
+        day=natural(day);asof=history_asof(day,as_of);sha=hashlib.sha256(data).hexdigest()
+        today=nstamp(self.clock()).date().isoformat()
+        if day<today:error('历史核对日的结果已固定，不能再导入')
         with self._snapshot() as (wb,op):
             return self._idempotent(op,'preview-history',key,[day,asof,filename,sha],
                     lambda:self._history_save(wb,op,day,asof,filename,data,actor,False))
@@ -440,7 +466,8 @@ class BalanceWorkbench:
                 if current['status']=='committed':return dict(id=ident,status='committed',version=current['version'])
                 if current['version']!=version:error('历史预览版本已变化',409,'STALE_VERSION')
                 raw=base64.b64decode(fetch(op,'history-original',current['sha256'])['file_base64'],validate=True)
-                day=iso(current['cutoff_date']);asof=current.get('asOf') or day
+                day=iso(current['cutoff_date']);asof=history_asof(day,current.get('asOf') or day)
+                if day<nstamp(self.clock()).date().isoformat():error('历史核对日的结果已固定，不能再导入')
                 period,items,counts=self._history(wb,op,day,asof,current['filename'],raw)
                 if counts['invalid'] or counts['conflicts']:error('历史归属或利率已变化，请重新预览',409,'HISTORY_CONFLICT')
                 prior=self._history_head(op,period,day)
@@ -452,8 +479,11 @@ class BalanceWorkbench:
                 current['sequence']=int((prior or {}).get('sequence',1 if prior else 0))+1
                 save(op,'history-imports',current)
                 self._advance_history(op,period,day,current)
-                return dict(id=ident,status='committed',version=2,sequence=current['sequence'],rowCount=len(items),**counts)
-            return self._idempotent(op,'commit-history',key,[ident,version],write)
+                return dict(id=ident,status='committed',version=2,sequence=current['sequence'],rowCount=len(items),day=day,**counts)
+            result=self._idempotent(op,'commit-history',key,[ident,version],write)
+        if result.get('day'):
+            self._refresh_day(result['day'],'quarter')
+        return result
 
     def _overlays(self,wb,op,accounts,asof):
         holds=defaultdict(list)
@@ -704,6 +734,30 @@ class BalanceWorkbench:
             output.append(row)
         return output
 
+    def _run_rows(self,op,run):
+        rows=[]
+        for i in range(0,run.get('rowCount',0),500):
+            page=maybe(op,'balance-v2-run-rows',run['id']+':'+str(i//500)) or {}
+            rows.extend(page.get('items') or [])
+        return rows
+
+    def _frozen_run(self,op,day,tab):
+        same_day,later=[],[]
+        for (raw,) in op.execute("SELECT value FROM objects WHERE kind='balance-v2-run'"):
+            obj=json.loads(raw)
+            if obj.get('workspace',self.ws)!=self.ws or obj.get('day')!=day or obj.get('tab')!=tab:
+                continue
+            created=(obj.get('created_at') or '')[:10]
+            (same_day if created==day else later).append(obj)
+        pool=same_day or later
+        if not pool:return None
+        pool.sort(key=lambda item:item.get('created_at') or '')
+        return pool[-1] if same_day else pool[0]
+
+    def _refresh_day(self,day,tab):
+        with self._snapshot() as (wb,op):
+            self._view(wb,op,day,tab)
+
     def _view(self,wb,op,day,tab):
         today=nstamp(self.clock()).date().isoformat()
         if day and day>today:error('核对日不能晚于今日')
@@ -715,6 +769,11 @@ class BalanceWorkbench:
             if day is None:
                 day=iso(snap['business_date']) if snap else today
         period=period_for(day)
+        if day<today:
+            frozen=self._frozen_run(op,day,tab)
+            if frozen:
+                return self._run_rows(op,frozen),dict(day=day,tab=tab,runId=frozen['id'],snapshot=frozen.get('snapshot'),
+                                                     period=period,notices=frozen.get('notices') or [])
         notices=[]
         history=[]
         if tab=='quarter':
@@ -791,6 +850,7 @@ class BalanceWorkbench:
 
     def annotate(self,day,item_id,fields,reason,version,*,actor,key):
         day=natural(day);reason=small_text(reason,'修改依据',1000)
+        if day<nstamp(self.clock()).date().isoformat():error('历史核对日的结果已固定，不能再修改')
         if not isinstance(fields,dict) or not fields or not set(fields)<=set(NOTE_FIELDS):error('季度标注只允许修改部门、利率和生效时间')
         if any(not isinstance(v,str) or len(v)>500 or any(ord(ch)<32 for ch in v) for v in fields.values()):error('修改内容无效')
         fields={k:v.strip() for k,v in fields.items()}
